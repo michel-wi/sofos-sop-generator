@@ -177,7 +177,7 @@ def bepaal_afvalcategorie(stofnaam, h_zinnen, cas_nummer):
         return "Categorie 4: Halogeen bevattende organische stoffen"
         
     organisch_termen = ['ethanol', 'methanol', 'acetone', 'aceton', 'isopropanol', 'butanol', 'ethylde', 'hexane', 'heptaan', 'tolueen', 'xyleen', 'dmso', 'acetonitrile', 'ethylacetate']
-    if any(ot in naam for ot in organisch_termen) or 'h225' in h or 'h226' in h:
+    if any(ot in naam for ot in organisch_termen) or 'H225' in h or 'H226' in h:
         return "Categorie 3: Halogeenvrije organische stoffen"
     
     return "Categorie 7: Onbekend! overleg met Dylan"
@@ -243,7 +243,7 @@ if df_stoffen.empty:
     st.error("Databasefout. Controleer je Secrets en verbinding.")
     st.stop()
 
-# --- BOUW HET ZOEKBare WEERGAVE WOORDENBOEK OP (NAAM + CAS) ---
+# --- BOUW HET ZOEKBARE WEERGAVE WOORDENBOEK OP (NAAM + CAS) ---
 weergave_dict = {"-- Handmatig invoeren --": "-- Handmatig invoeren --"}
 cas_col_global = next((col for col in df_stoffen.columns if 'cas' in col.lower()), 'CAS-NUMMER')
 db_stoffen_lijst = []
@@ -294,7 +294,6 @@ with tab1:
     
     standaard_stoffen = st.session_state.get('gevonden_stoffen', [])
     
-    # We voegen de format_func toe, waardoor hij in het scherm zoekt op "Naam (CAS: ...)"
     gekozen_stoffen = st.multiselect(
         "Stoffen voor dit protocol (Zoek op naam of CAS-nummer) / Substances for this protocol:", 
         complete_stoffen_lijst, 
@@ -314,7 +313,6 @@ with tab1:
         final_cmr = "Uitgevinkt"
         
         if is_synoniem:
-            # Drop-down met format_func voor de CAS weergave
             koppel_keuze = st.selectbox(
                 "Koppel aan bestaande stof (Zoek op original name of CAS):", 
                 ["-- Handmatig invoeren --"] + sorted(db_stoffen_lijst),
