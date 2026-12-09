@@ -514,9 +514,13 @@ with tab3:
         st.markdown(f"- **H-zinnen / H-statements:** {b['h_zinnen']} | **Dampdruk / Vapor pressure:** {b['damp']} hPa | **COSHH:** {coshh}")
         st.markdown(f"- **Handeling / Handling:** {b['h_val'][0]}, {b['v_val'][0]}")
         
-        if "Groen" in risico_kleur or "Low" in risico_kleur: st.success(f"**Blootstellingsklasse / Exposure class {exp_klasse} | Score:** {risico_kleur}")
-        elif "Oranje" in risico_kleur or "Medium" in risico_kleur: st.warning(f"**Blootstellingsklasse / Exposure class {exp_klasse} | Score:** {risico_kleur}")
-        else: st.error(f"**Blootstellingsklasse / Exposure class {exp_klasse} | Score:** {risico_kleur}")
+        score_tekst = f"Berekende score: `{score_EM:.7f}` | Blootstellingsklasse {exp_klasse} | {risico_kleur}"
+        if "Groen" in risico_kleur or "Low" in risico_kleur:
+            st.success(score_tekst)
+        elif "Oranje" in risico_kleur or "Medium" in risico_kleur:
+            st.warning(score_tekst)
+        else:
+            st.error(score_tekst)
         
         st.markdown(f"**STOP-strategie / strategy:** Substitutie / Substitution: *{b['sub']}* | Technisch / Technical: *{b['tech']}* | Organisatorisch / Organizational: *{b['org']}* | PBM / PPE: *{b['pbm']}*")
         st.markdown(f"**Afvalverwerking / Waste Disposal:** ♻️ *{b['afval']}*")
