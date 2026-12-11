@@ -1,7 +1,13 @@
 import pandas as pd
 import streamlit as st
 
-from modules.afval import AFVAL_CATEGORIEEN, bepaal_afvalcategorie
+from modules.afval import (
+    AFVAL_CATEGORIEEN,
+    CAT_7,
+    bepaal_afvalcategorie,
+    is_anorganisch_fosfaatzout,
+    schoon_cas_nummer,
+)
 from modules.berekeningen import check_cmr_status
 
 
@@ -32,20 +38,24 @@ def render_tab_invoer(gekozen_stoffen, df_stoffen):
         else:
             display_naam = f"{stof} ({str(orig_name).strip()})"
 
-        h_zinnen_db = stof_data.get('H-ZINNEN (TEKST', 'Geen') if hasattr(stof_data, 'get') else 'Geen'
-        if not h_zinnen_db or h_zinnen_db == 'Geen':
+        h_zinnen_db = stof_data.get('H-ZINNEN (TEKST', None) if hasattr(stof_data, 'get') else None
+        if h_zinnen_db is None or pd.isna(h_zinnen_db) or str(h_zinnen_db).strip() in ('', 'Geen'):
             h_zinnen_db = stof_data.get('H-ZINNEN (TEKST)', 'Geen') if hasattr(stof_data, 'get') else 'Geen'
+        if h_zinnen_db is None or pd.isna(h_zinnen_db) or str(h_zinnen_db).strip() == '':
+            h_zinnen_db = 'Geen'
 
-        cas_nummer = stof_data.get('CAS-NUMMER', 'Onbekend') if hasattr(stof_data, 'get') else 'Onbekend'
+        raw_cas = stof_data.get('CAS-NUMMER', '') if hasattr(stof_data, 'get') else ''
+        cas_clean = schoon_cas_nummer(raw_cas)
+        cas_nummer = cas_clean if cas_clean else 'Onbekend'
         db_cmr = stof_data.get('CMR', '') if hasattr(stof_data, 'get') else ''
 
         is_cmr = check_cmr_status(h_zinnen_db, db_cmr)
 
-        voorgestelde_afval = bepaal_afvalcategorie(stof, h_zinnen_db, cas_nummer)
+        voorgestelde_afval = bepaal_afvalcategorie(stof, h_zinnen_db, cas_clean)
         try:
             default_afval_idx = AFVAL_CATEGORIEEN.index(voorgestelde_afval)
         except ValueError:
-            default_afval_idx = 6
+            default_afval_idx = AFVAL_CATEGORIEEN.index(CAT_7)
 
         st.markdown(f"### ⚙️ {display_naam}")
         if is_handmatig:
@@ -140,6 +150,8 @@ def render_tab_invoer(gekozen_stoffen, df_stoffen):
             index=default_afval_idx,
             key=f"afval_{stof}",
         )
+        if voorgestelde_afval == CAT_7 and is_anorganisch_fosfaatzout(cas_clean):
+            st.caption("ℹ️ *Fosfaatoplossing: kies Cat 1 (pH ≤ 7) of Cat 2 (pH > 7) afhankelijk van de pH.*")
 
         st.divider()
         beoordelingen[stof] = {
