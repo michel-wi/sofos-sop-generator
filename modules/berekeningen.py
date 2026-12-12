@@ -2,18 +2,13 @@ import re
 import pandas as pd
 
 
-def bereken_blootstellingsscore(dampspanning, is_vast, hoeveelheid, locatie, ventilatie, duur, frequentie):
+def bereken_blootstellingsscore(
+    dampspanning, is_vast, hoeveelheid, locatie, ventilatie, duur, frequentie, concentratie: float = 100.0
+):
     if is_vast:
         Ei = 0.01
     else:
-        if dampspanning >= 800:
-            Ei = 1.00000
-        elif dampspanning >= 200:
-            Ei = 0.80000
-        elif dampspanning >= 50:
-            Ei = 0.19000
-        else:
-            Ei = 0.02267
+        Ei = min(1.0, max(0.0, (float(dampspanning) * (float(concentratie) / 100.0)) / 300.0))
 
     score_em = Ei * hoeveelheid * locatie * ventilatie * duur * frequentie
 

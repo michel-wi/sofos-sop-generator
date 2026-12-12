@@ -40,6 +40,7 @@ def render_tab_sop(gekozen_stoffen, beoordelingen):
             b['v_val'][1],
             b['d_val'][1],
             b['f_val'][1],
+            concentratie=b.get('concentratie', 100.0),
         )
         coshh = bereken_coshh_klasse(b['h_zinnen'])
         risico_kleur = bepaal_risico_kleur(coshh, exp_klasse, b['is_cmr'])
@@ -55,7 +56,7 @@ def render_tab_sop(gekozen_stoffen, beoordelingen):
             )
 
         st.markdown(
-            f"- **H-zinnen / H-statements:** {b['h_zinnen']} | **Dampdruk / Vapor pressure:** {b['damp']} hPa | **COSHH:** {coshh}"
+            f"- **H-zinnen / H-statements:** {b['h_zinnen']} | **Dampdruk / Vapor pressure:** {b['damp']} hPa | **Concentratie / Concentration:** {b.get('concentratie', 100.0):g}% | **COSHH:** {coshh}"
         )
         st.markdown(f"- **Handeling / Handling:** {b['h_val'][0]}, {b['v_val'][0]}")
 

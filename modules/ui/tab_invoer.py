@@ -69,6 +69,15 @@ def render_tab_invoer(gekozen_stoffen, df_stoffen):
             is_vast = st.checkbox("Vaste stof (Firm granules) / Solid substance", value=False, key=f"vast_{stof}")
             st.caption("Vul de dampdruk in volgens SDS rubriek 9 of GESTIS. (Fill in vapor pressure from SDS section 9).")
             dampspanning = st.number_input("Dampdruk / Vapor pressure (hPa)", value=0.0, key=f"damp_{stof}")
+            concentratie = st.number_input(
+                "Concentratie / Concentration (%)",
+                min_value=0.0,
+                max_value=100.0,
+                value=100.0,
+                step=1.0,
+                key=f"conc_{stof}",
+            )
+            st.caption("Vul het percentage uit SDS rubriek 3 in (standaard 100% voor pure stof).")
         with c2:
             h = st.selectbox(
                 "Hoeveelheid / Quantity",
@@ -159,6 +168,7 @@ def render_tab_invoer(gekozen_stoffen, df_stoffen):
             'cas': cas_nummer,
             'h_zinnen': h_zinnen_db,
             'damp': dampspanning,
+            'concentratie': concentratie,
             'vast': is_vast,
             'h_val': h,
             'v_val': v,
