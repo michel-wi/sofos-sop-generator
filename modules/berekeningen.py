@@ -2,6 +2,43 @@ import re
 import pandas as pd
 
 
+CMR_BASIS_CODES: tuple[str, ...] = (
+    "H340",
+    "H341",
+    "H350",
+    "H351",
+    "H360",
+    "H361",
+    "H362",
+)
+CMR_CODE_REGEX = re.compile(
+    r"\b(?:" + "|".join(CMR_BASIS_CODES) + r")(?:[A-Za-z]+)?\b",
+    re.IGNORECASE,
+)
+
+
+def extraheer_cmr_codes(h_zinnen) -> list[str]:
+    """Extraheert unieke CMR H-codes (incl. subvarianten zoals H350i, H360FD) uit tekst of lijsten."""
+    if h_zinnen is None:
+        return []
+    if isinstance(h_zinnen, (list, tuple, set)):
+        tekst = " ".join(str(item) for item in h_zinnen if item is not None and not pd.isna(item))
+    else:
+        if pd.isna(h_zinnen):
+            return []
+        tekst = str(h_zinnen)
+
+    gevonden: list[str] = []
+    gezien: set[str] = set()
+    for match in CMR_CODE_REGEX.findall(tekst):
+        genormaliseerd = "H" + match[1:].strip()
+        sleutel = genormaliseerd.upper()
+        if sleutel not in gezien:
+            gezien.add(sleutel)
+            gevonden.append(genormaliseerd)
+    return gevonden
+
+
 def bereken_blootstellingsscore(
     dampspanning, is_vast, hoeveelheid, locatie, ventilatie, duur, frequentie, concentratie: float = 100.0
 ):
@@ -52,16 +89,19 @@ def bereken_coshh_klasse(h_zinnen_tekst):
     return hoogste_klasse
 
 
-def check_cmr_status(h_zinnen_tekst, db_cmr_val):
-    db_is_cmr = (
-        'aangevinkt' in str(db_cmr_val).strip().lower()
-        or 'true' in str(db_cmr_val).strip().lower()
-        or '1' in str(db_cmr_val).strip().lower()
-    )
-    h_zinnen = str(h_zinnen_tekst).upper()
-    cmr_h_zinnen = ["H340", "H350", "H350I", "H360", "H341", "H351", "H361"]
-    h_found = any(h in h_zinnen for h in cmr_h_zinnen)
-    return db_is_cmr or h_found
+def check_cmr_status(h_zinnen_tekst, db_cmr_val="") -> bool:
+    if db_cmr_val is None or (not isinstance(db_cmr_val, bool) and pd.isna(db_cmr_val)):
+        db_is_cmr = False
+    elif isinstance(db_cmr_val, bool):
+        db_is_cmr = db_cmr_val
+    else:
+        db_str = str(db_cmr_val).strip().lower()
+        db_is_cmr = (
+            'aangevinkt' in db_str
+            or 'true' in db_str
+            or '1' in db_str
+        )
+    return bool(db_is_cmr or extraheer_cmr_codes(h_zinnen_tekst))
 
 
 def bepaal_risico_kleur(coshh, exp_klasse, is_cmr):

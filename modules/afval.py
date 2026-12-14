@@ -310,7 +310,7 @@ def _parse_vlampunt_uit_pug_view(pug_view_json) -> float | None:
     return laagste
 
 
-def bepaal_cat3_of_3a(cas_nummer, h_codes) -> str:
+def bepaal_cat3_of_3a(cas_nummer, h_codes, vlampunt_c: float | None = None) -> str:
     """
     Bepaalt of een Categorie 3-stof valt onder:
     - Categorie 3 (vlampunt < 60 °C)
@@ -326,6 +326,10 @@ def bepaal_cat3_of_3a(cas_nummer, h_codes) -> str:
     # Stap A: ontvlambaarheidscodes aanwezig -> Categorie 3
     if codes & ONTVLAMBAAR_HZINNEN:
         return CAT_3
+
+    # Stap A2: expliciet vlampunt uit SDS beschikbaar
+    if vlampunt_c is not None:
+        return CAT_3A if float(vlampunt_c) > 60.0 else CAT_3
 
     # Stap B: wel H-zinnen bekend, maar geen ontvlambaarheidscode -> Categorie 3A
     if codes:
@@ -373,7 +377,7 @@ def is_anorganisch_fosfaatzout(cas_nummer) -> bool:
 
 
 @st.cache_data(ttl=86400)
-def bepaal_afvalcategorie(stofnaam, h_zinnen, cas_nummer) -> str:
+def bepaal_afvalcategorie(stofnaam, h_zinnen, cas_nummer, vlampunt_c: float | None = None) -> str:
     naam = _schoon_tekst(stofnaam).lower()
     h_codes = extraheer_h_codes(h_zinnen)
     cas_clean = schoon_cas_nummer(cas_nummer)
@@ -407,7 +411,7 @@ def bepaal_afvalcategorie(stofnaam, h_zinnen, cas_nummer) -> str:
                 if elementen & HALOGENEN:
                     return CAT_4
                 if "H" in elementen:
-                    return bepaal_cat3_of_3a(cas_clean, h_codes)
+                    return bepaal_cat3_of_3a(cas_clean, h_codes, vlampunt_c=vlampunt_c)
 
             # 2c. Specifieke anorganische groepen zonder C
             if "C" not in elementen:
@@ -456,6 +460,6 @@ def bepaal_afvalcategorie(stofnaam, h_zinnen, cas_nummer) -> str:
         return CAT_4
 
     if any(term in naam for term in CAT3_ORGANISCH_TERMEN) or (h_codes & ONTVLAMBAAR_HZINNEN):
-        return bepaal_cat3_of_3a(cas_clean, h_codes)
+        return bepaal_cat3_of_3a(cas_clean, h_codes, vlampunt_c=vlampunt_c)
 
     return CAT_7

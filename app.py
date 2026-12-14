@@ -22,6 +22,9 @@ st.markdown("""
 
 if 'handmatige_stoffen_data' not in st.session_state:
     st.session_state['handmatige_stoffen_data'] = {}
+st.session_state.setdefault('sds_prefill_pending', {})
+st.session_state.setdefault('sds_sessie_overrides', {})
+st.session_state.setdefault('pending_selectie_stoffen', [])
 
 if not check_password():
     st.stop()

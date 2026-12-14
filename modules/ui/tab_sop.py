@@ -55,8 +55,13 @@ def render_tab_sop(gekozen_stoffen, beoordelingen):
                 "🚨 **OFFICIELE CMR-STOF / OFFICIAL CMR SUBSTANCE (Wettelijke vervangingsverplichting / Legal substitution obligation)**"
             )
 
+        vlampunt_txt = (
+            f" | **Vlampunt / Flash point:** {b['vlampunt_c']:g} °C"
+            if b.get('vlampunt_c') is not None
+            else ""
+        )
         st.markdown(
-            f"- **H-zinnen / H-statements:** {b['h_zinnen']} | **Dampdruk / Vapor pressure:** {b['damp']} hPa | **Concentratie / Concentration:** {b.get('concentratie', 100.0):g}% | **COSHH:** {coshh}"
+            f"- **H-zinnen / H-statements:** {b['h_zinnen']} | **Dampdruk / Vapor pressure:** {b['damp']} hPa | **Concentratie / Concentration:** {b.get('concentratie', 100.0):g}%{vlampunt_txt} | **COSHH:** {coshh}"
         )
         st.markdown(f"- **Handeling / Handling:** {b['h_val'][0]}, {b['v_val'][0]}")
 
