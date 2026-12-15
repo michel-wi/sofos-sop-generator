@@ -110,3 +110,28 @@ def bepaal_risico_kleur(coshh, exp_klasse, is_cmr):
     if exp_klasse == 1 and coshh in ["A", "B"]:
         return "Laag (Groen / Low - Green)"
     return "Midden (Oranje / Medium - Orange)"
+
+
+def formatteer_blootstellingsscore(score_em: float) -> str:
+    """Formatteert de berekende blootstellingsscore leesbaar, ook voor zeer kleine positieve waarden."""
+    waarde = float(score_em)
+    if waarde == 0.0:
+        return "0.0000000"
+    if 0.0 < waarde < 1e-6:
+        return f"{waarde:.2e}"
+    return f"{waarde:.7f}"
+
+
+def heeft_ontbrekende_dampdruk_waarschuwing(dampdruk_hpa, is_vast: bool) -> bool:
+    """Geeft True voor vloeistoffen waarbij geen positieve dampdruk (<= 0,0 hPa) is ingevuld."""
+    if bool(is_vast):
+        return False
+    if dampdruk_hpa is None or (not isinstance(dampdruk_hpa, (int, float)) and pd.isna(dampdruk_hpa)):
+        return True
+    try:
+        waarde = float(dampdruk_hpa)
+    except (TypeError, ValueError):
+        return True
+    if pd.isna(waarde):
+        return True
+    return waarde <= 0.0

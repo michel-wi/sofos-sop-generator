@@ -6,6 +6,8 @@ from modules.berekeningen import (
     bepaal_risico_kleur,
     bereken_blootstellingsscore,
     bereken_coshh_klasse,
+    formatteer_blootstellingsscore,
+    heeft_ontbrekende_dampdruk_waarschuwing,
 )
 
 
@@ -68,13 +70,22 @@ def render_tab_sop(gekozen_stoffen, beoordelingen):
         )
         st.markdown(f"- **Handeling / Handling:** {b['h_val'][0]}, {b['v_val'][0]}")
 
-        score_tekst = f"Berekende score: `{score_EM:.7f}` | Blootstellingsklasse {exp_klasse} | {risico_kleur}"
+        score_tekst = (
+            f"Berekende score: `{formatteer_blootstellingsscore(score_EM)}` | "
+            f"Blootstellingsklasse {exp_klasse} | {risico_kleur}"
+        )
         if "Groen" in risico_kleur or "Low" in risico_kleur:
             st.success(score_tekst)
         elif "Oranje" in risico_kleur or "Medium" in risico_kleur:
             st.warning(score_tekst)
         else:
             st.error(score_tekst)
+
+        if heeft_ontbrekende_dampdruk_waarschuwing(b['damp'], b['vast']):
+            st.warning(
+                "Let op: Score = 0 door ontbrekende dampdruk (0,0 hPa) — vul de dampdruk uit Rubriek 9 / GESTIS in, "
+                "of splits het mengsel in Tab 1 uit naar losse componenten."
+            )
 
         st.markdown(
             f"**STOP-strategie / strategy:** Substitutie / Substitution: *{b['sub']}* | Technisch / Technical: *{b['tech']}* | Organisatorisch / Organizational: *{b['org']}* | PBM / PPE: *{b['pbm']}*"
