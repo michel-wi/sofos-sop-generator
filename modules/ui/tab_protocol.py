@@ -14,6 +14,7 @@ from modules.msds_bibliotheek import (
     sds_rij_naar_analyse_resultaat,
     sla_msds_op,
     strip_merk_prefix,
+    vind_synoniem_conflicten,
     werk_synoniemen_bij,
 )
 from modules.msds_reader import (
@@ -64,6 +65,41 @@ def _format_mengsel_optie_label(rij: dict) -> str:
     if syns:
         label += f" ({syns})"
     return label
+
+
+def _format_leverancier_kandidaat_label(rij: dict) -> str:
+    lev = str(rij.get("leverancier") or "Onbekende leverancier").strip()
+    naam = str(rij.get("productnaam") or "").strip()
+    details = []
+    if rij.get("revisiedatum"):
+        details.append(f"rev. {str(rij['revisiedatum']).strip()}")
+    if rij.get("vlampunt_c") is not None:
+        details.append(f"vlampunt {float(rij['vlampunt_c']):g} °C")
+    if rij.get("dampspanning_hpa") is not None:
+        details.append(f"dampdruk {float(rij['dampspanning_hpa']):g} hPa")
+    if rij.get("h_zinnen_afgeleid_uit_tekst"):
+        details.append("US OSHA")
+    detail_txt = f" ({', '.join(details)})" if details else ""
+    return f"{lev} — {naam}{detail_txt}" if naam else f"{lev}{detail_txt}"
+
+
+def bouw_som_rekenpercentages_melding(aangevinkte_percentages) -> str | None:
+    """
+    Geeft een rustige uitlegmelding terug wanneer de som van aangevinkte
+    rekenpercentages uit Rubriek 3 strikt groter is dan 100.0%, anders None.
+    """
+    som = sum(float(p) for p in (aangevinkte_percentages or []) if p is not None)
+    if som <= 100.0 + 1e-9:
+        return None
+    som_afgerond = round(som, 2)
+    if som_afgerond.is_integer():
+        som_str = str(int(som_afgerond))
+    else:
+        som_str = f"{som_afgerond:g}".replace(".", ",")
+    return (
+        f"Som van aangevinkte rekenpercentages: {som_str}% (worst-case bovengrenzen uit Rubriek 3). "
+        "Voor losse blootstellingsberekeningen per stof is dit veilig; pas handmatig aan als de exacte verhouding bekend is."
+    )
 
 
 def _sla_stof_optioneel_op(supabase_client, naam: str, cas: str, h_tekst: str, cmr_str: str, orig: str = "") -> bool:
@@ -596,6 +632,12 @@ def _render_sds_controlescherm(
 
             component_keuzes.append((gekozen, comp, pct, gekozen_match))
 
+    som_melding = bouw_som_rekenpercentages_melding(
+        [pct for gekozen, _comp, pct, _match in component_keuzes if gekozen]
+    )
+    if som_melding:
+        st.info(som_melding)
+
     # Synoniemen-veld (tussen de onderste component en de opslagvinkjes)
     syn_standaard = _bouw_vooringevulde_synoniemen(resultaat, bibliotheek, bib_rij)
     if bron == "bibliotheek" and bib_rij and bib_rij.get("sleutel"):
@@ -627,6 +669,31 @@ def _render_sds_controlescherm(
             value=syn_standaard,
             placeholder="bijv. SEVAG, PCI, fenol/chloroform/isoamylalcohol",
             key=f"tab1_sds_syn_mix_{run_id}",
+        )
+
+    eigen_sleutel_mix = (
+        str(bib_rij["sleutel"])
+        if bib_rij and bib_rij.get("sleutel")
+        else maak_mengsel_sleutel(resultaat.productnaam, resultaat.leverancier, resultaat.catalogusnummer)
+    )
+    syn_conflicten = vind_synoniem_conflicten(
+        bibliotheek,
+        resultaat.productnaam,
+        synoniemen_tekst,
+        eigen_sleutel=eigen_sleutel_mix,
+    )
+    if syn_conflicten:
+        conflict_regels = []
+        for conf in syn_conflicten:
+            termen_str = ", ".join(f"`{t}`" for t in conf["gedeelde_termen"])
+            rev_str = f" ({conf['revisiedatum']})" if conf.get("revisiedatum") else ""
+            conflict_regels.append(
+                f"**{conf['leverancier']}**{rev_str} — *{conf['productnaam']}* via {termen_str}"
+            )
+        st.warning(
+            "⚠️ **Gedeelde naam of synoniem met een andere leverancier in de SDS-bibliotheek:** "
+            + "; ".join(conflict_regels)
+            + ". Beide leveranciers blijven apart opgeslagen; bij een gedeelde zoekterm krijgt het meest complete SDS voorrang."
         )
 
     opt_save_bib_mix = False
@@ -752,6 +819,7 @@ def _render_sds_controlescherm(
                 "CMR": cmr_str,
                 "is_handmatig": True,
                 "is_mengsel": True,
+                "msds_sleutel": eigen_sleutel_mix,
                 "original_name": "",
                 "componenten_json": componenten_payload,
                 "leverancier": resultaat.leverancier,
@@ -851,19 +919,43 @@ def render_tab_protocol(df_stoffen, supabase_client, weergave_dict, db_stoffen_l
 
     herkende_mengsels = st.session_state.get("tab1_herkende_mengsels") or []
     for idx, hm in enumerate(herkende_mengsels):
-        hm_cols = st.columns([4, 1.3])
-        with hm_cols[0]:
+        kandidaten = hm.get("kandidaten") or ([hm["rij"]] if hm.get("rij") else [])
+        if len(kandidaten) > 1:
             st.info(
-                f"🧪 **Opgeslagen mengsel herkend** via `'{hm['gematchte_tekst']}'`: "
-                f"**{hm['productnaam']}**"
+                f"🧪 **Opgeslagen mengsel herkend** via `'{hm['gematchte_tekst']}'` "
+                f"({len(kandidaten)} leveranciers beschikbaar — meest complete SDS staat bovenaan):"
             )
-        with hm_cols[1]:
-            if st.button(
-                "Open controlescherm",
-                key=f"tab1_open_herkend_mengsel_{idx}_{hm['sleutel']}",
-            ):
-                _laad_mengsel_uit_bibliotheek_in_controlescherm(hm["rij"])
-                st.rerun()
+            hm_cols = st.columns([4, 1.3])
+            with hm_cols[0]:
+                gekozen_kand_idx = st.selectbox(
+                    "Kies leverancier",
+                    options=list(range(len(kandidaten))),
+                    index=0,
+                    format_func=lambda i, k_list=kandidaten: _format_leverancier_kandidaat_label(k_list[i]),
+                    key=f"tab1_kies_herkend_mengsel_{idx}_{hm['sleutel']}",
+                    label_visibility="collapsed",
+                )
+            with hm_cols[1]:
+                if st.button(
+                    "Open controlescherm",
+                    key=f"tab1_open_herkend_mengsel_{idx}_{hm['sleutel']}",
+                ):
+                    _laad_mengsel_uit_bibliotheek_in_controlescherm(kandidaten[gekozen_kand_idx])
+                    st.rerun()
+        elif kandidaten:
+            hm_cols = st.columns([4, 1.3])
+            with hm_cols[0]:
+                st.info(
+                    f"🧪 **Opgeslagen mengsel herkend** via `'{hm['gematchte_tekst']}'`: "
+                    f"**{hm['productnaam']}**"
+                )
+            with hm_cols[1]:
+                if st.button(
+                    "Open controlescherm",
+                    key=f"tab1_open_herkend_mengsel_{idx}_{hm['sleutel']}",
+                ):
+                    _laad_mengsel_uit_bibliotheek_in_controlescherm(kandidaten[0])
+                    st.rerun()
 
     expander_open = bool(
         st.session_state.get("tab1_sds_expander_open", False)

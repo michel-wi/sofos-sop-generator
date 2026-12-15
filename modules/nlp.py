@@ -7,7 +7,9 @@ import PyPDF2
 from modules.msds_bibliotheek import (
     bouw_mengsel_regex,
     is_geldig_cas,
+    normaliseer_mengsel_zoekterm,
     parse_synoniemen,
+    sorteer_mengsel_kandidaten,
     strip_merk_prefix,
 )
 from modules.msds_reader import koppel_component_aan_database
@@ -66,52 +68,72 @@ def vind_stoffen_in_tekst(
 
     # 1) Eerst opgeslagen mengsels herkennen + gematchte fragmenten maskeren tegen dubbeltellingen
     herkende_mengsels: list[dict] = []
-    geziene_mengsels: set[str] = set()
+    geziene_groepen: set[tuple[str, ...]] = set()
     gemaskeerde_chars = list(tekst_str)
     werktekst = tekst_str
 
     if msds_bibliotheek:
-        mengsel_termen: list[tuple[str, str, dict]] = []
+        # Groepeer alle mengsel-kandidaten per genormaliseerde zoekterm
+        termen_groepen: dict[str, dict] = {}
         for sleutel, rij in (msds_bibliotheek.get("mengsels") or {}).items():
             productnaam = str(rij.get("productnaam") or "").strip()
-            kandidaten = [productnaam, strip_merk_prefix(productnaam)] + parse_synoniemen(
+            kandidaten_namen = [productnaam, strip_merk_prefix(productnaam)] + parse_synoniemen(
                 rij.get("synoniemen")
             )
             gezien_voor_rij: set[str] = set()
-            for term in kandidaten:
+            for term in kandidaten_namen:
                 term_clean = str(term or "").strip()
                 if len(term_clean) < 3:
                     continue
-                term_key = term_clean.lower()
-                if term_key not in gezien_voor_rij:
-                    gezien_voor_rij.add(term_key)
-                    mengsel_termen.append((term_clean, sleutel, rij))
+                norm_term = normaliseer_mengsel_zoekterm(term_clean)
+                if not norm_term or norm_term in gezien_voor_rij:
+                    continue
+                gezien_voor_rij.add(norm_term)
+                groep = termen_groepen.setdefault(
+                    norm_term,
+                    {"rep_term": term_clean, "kandidaten": []},
+                )
+                if len(term_clean) > len(groep["rep_term"]):
+                    groep["rep_term"] = term_clean
+                groep["kandidaten"].append(rij)
 
         # Langste zoekterm eerst zodat volledige namen vóór korte synoniemen maskeren
-        mengsel_termen.sort(key=lambda item: len(item[0]), reverse=True)
+        gesorteerde_groepen = sorted(
+            termen_groepen.values(),
+            key=lambda g: len(g["rep_term"]),
+            reverse=True,
+        )
 
-        for term, sleutel, rij in mengsel_termen:
-            patroon = bouw_mengsel_regex(term)
+        for groep in gesorteerde_groepen:
+            rep_term = groep["rep_term"]
+            patroon = bouw_mengsel_regex(rep_term)
             if patroon is None:
                 continue
             heeft_match = False
+            eerste_match_tekst = None
             for match in patroon.finditer(werktekst):
                 heeft_match = True
-                if sleutel not in geziene_mengsels:
-                    geziene_mengsels.add(sleutel)
-                    herkende_mengsels.append(
-                        {
-                            "sleutel": sleutel,
-                            "productnaam": str(rij.get("productnaam") or "").strip(),
-                            "gematchte_tekst": match.group(0),
-                            "zoekterm": term,
-                            "rij": rij,
-                        }
-                    )
+                if eerste_match_tekst is None:
+                    eerste_match_tekst = match.group(0)
                 for pos in range(match.start(), match.end()):
                     gemaskeerde_chars[pos] = " "
             if heeft_match:
                 werktekst = "".join(gemaskeerde_chars)
+                kandidaten = sorteer_mengsel_kandidaten(groep["kandidaten"])
+                groep_sleutel = tuple(sorted(str(r.get("sleutel") or "") for r in kandidaten))
+                if kandidaten and groep_sleutel not in geziene_groepen:
+                    geziene_groepen.add(groep_sleutel)
+                    beste = kandidaten[0]
+                    herkende_mengsels.append(
+                        {
+                            "sleutel": str(beste.get("sleutel") or ""),
+                            "productnaam": str(beste.get("productnaam") or "").strip(),
+                            "gematchte_tekst": eerste_match_tekst or rep_term,
+                            "zoekterm": rep_term,
+                            "rij": beste,
+                            "kandidaten": kandidaten,
+                        }
+                    )
 
     # 2) Losse stofnamen in de (na mengsel-maskering) overgebleven tekst
     gevonden_stoffen: list[str] = []

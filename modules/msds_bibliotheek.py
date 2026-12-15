@@ -362,20 +362,53 @@ def wis_msds_bibliotheek_cache():
     _laad_msds_rijen_cached.clear()
 
 
+def sorteer_mengsel_kandidaten(kandidaten: list[dict]) -> list[dict]:
+    """
+    Sorteert mengsel-kandidaten voor dezelfde zoekterm op hoogste datakwaliteit eerst:
+    1) Aantal ingevulde fysische velden (`dampspanning_hpa` + `vlampunt_c`, hoogst eerst)
+    2) Officiële CLP H-zinnen boven afgeleide US OSHA-zinnen (`not h_zinnen_afgeleid_uit_tekst`)
+    3) Nieuwste `revisiedatum` (desc)
+    4) Nieuwste `bijgewerkt_op` (desc) als tie-breaker
+    """
+    uniek: list[dict] = []
+    gezien: set[str] = set()
+    for rij in kandidaten or []:
+        if not isinstance(rij, dict):
+            continue
+        sleutel = str(rij.get("sleutel") or id(rij))
+        if sleutel not in gezien:
+            gezien.add(sleutel)
+            uniek.append(rij)
+
+    uniek.sort(key=lambda r: str(r.get("sleutel") or "").lower())
+    uniek.sort(
+        key=lambda r: (
+            (1 if r.get("dampspanning_hpa") is not None else 0)
+            + (1 if r.get("vlampunt_c") is not None else 0),
+            0 if bool(r.get("h_zinnen_afgeleid_uit_tekst", False)) else 1,
+            str(r.get("revisiedatum") or "").strip(),
+            str(r.get("bijgewerkt_op") or "").strip(),
+        ),
+        reverse=True,
+    )
+    return uniek
+
+
 def laad_msds_bibliotheek(supabase) -> dict:
     """
     Laadt alle rijen uit `msds_gegevens` en bouwt directe lookup-structuren:
     - `zuivere_stoffen`: dict op genormaliseerd CAS-nummer
     - `zuivere_synoniemen`: lijst van `(cas_nummer, synoniem)`-paren
     - `mengsels`: dict op `sleutel` (gesorteerd op productnaam)
-    - `mengsels_op_naam`: lookup-dict op `normaliseer_mengsel_zoekterm(...)`
+    - `mengsels_op_naam_lijst`: dict op `normaliseer_mengsel_zoekterm(...)` -> gesorteerde lijst van alle matchende mengsels
+    - `mengsels_op_naam`: lookup-dict op `normaliseer_mengsel_zoekterm(...)` -> best gerankte kandidaat
     """
     rijen = _laad_msds_rijen_cached(supabase, id(supabase)) if supabase else []
 
     zuivere_stoffen: dict[str, dict] = {}
     zuivere_synoniemen: list[tuple[str, str]] = []
     mengsels_ruw: list[dict] = []
-    mengsels_op_naam: dict[str, dict] = {}
+    mengsels_op_naam_ruw: dict[str, list[dict]] = {}
 
     for ruwe_rij in rijen:
         rij = _normaliseer_bibliotheek_rij(ruwe_rij)
@@ -399,20 +432,93 @@ def laad_msds_bibliotheek(supabase) -> dict:
         kandidaat_namen = [productnaam, strip_merk_prefix(productnaam)] + parse_synoniemen(
             rij.get("synoniemen")
         )
+        gezien_termen: set[str] = set()
         for naam_variant in kandidaat_namen:
             norm_sleutel = normaliseer_mengsel_zoekterm(naam_variant)
-            if norm_sleutel and norm_sleutel not in mengsels_op_naam:
-                mengsels_op_naam[norm_sleutel] = rij
+            if norm_sleutel and norm_sleutel not in gezien_termen:
+                gezien_termen.add(norm_sleutel)
+                mengsels_op_naam_ruw.setdefault(norm_sleutel, []).append(rij)
+
+    mengsels_op_naam_lijst: dict[str, list[dict]] = {}
+    mengsels_op_naam: dict[str, dict] = {}
+    for norm_sleutel, lijst in mengsels_op_naam_ruw.items():
+        gesorteerd = sorteer_mengsel_kandidaten(lijst)
+        if gesorteerd:
+            mengsels_op_naam_lijst[norm_sleutel] = gesorteerd
+            mengsels_op_naam[norm_sleutel] = gesorteerd[0]
 
     return {
         "zuivere_stoffen": zuivere_stoffen,
         "zuivere_synoniemen": zuivere_synoniemen,
         "mengsels": mengsels,
+        "mengsels_op_naam_lijst": mengsels_op_naam_lijst,
         "mengsels_op_naam": mengsels_op_naam,
     }
 
 
 laad_msds_bibliotheek.clear = wis_msds_bibliotheek_cache
+
+
+def vind_synoniem_conflicten(
+    bibliotheek: Optional[dict],
+    productnaam: str,
+    synoniemen_lijst,
+    eigen_sleutel: Optional[str] = None,
+) -> list[dict]:
+    """
+    Geeft een lijst terug van andere leveranciers-records in `bibliotheek` die al dezelfde
+    merkvrije naam of een van de opgegeven synoniemen gebruiken. Negeert `eigen_sleutel`.
+    """
+    if not bibliotheek:
+        return []
+
+    eigen_clean = str(eigen_sleutel).strip() if eigen_sleutel else None
+    product_str = str(productnaam or "").strip()
+    merkvrij = strip_merk_prefix(product_str)
+    te_checken = [product_str, merkvrij] + parse_synoniemen(synoniemen_lijst)
+
+    termen_op_norm: dict[str, str] = {}
+    for term in te_checken:
+        schoon = str(term or "").strip()
+        if not schoon:
+            continue
+        norm = normaliseer_mengsel_zoekterm(schoon)
+        if norm and norm not in termen_op_norm:
+            termen_op_norm[norm] = schoon
+
+    if not termen_op_norm:
+        return []
+
+    mengsels_op_naam_lijst = bibliotheek.get("mengsels_op_naam_lijst")
+    if mengsels_op_naam_lijst is None:
+        # Fallback als een aanroeper alleen `mengsels` in de dict heeft gevuld
+        mengsels_op_naam_lijst = {}
+        for rij in (bibliotheek.get("mengsels") or {}).values():
+            r_naam = str(rij.get("productnaam") or "").strip()
+            for v in [r_naam, strip_merk_prefix(r_naam)] + parse_synoniemen(rij.get("synoniemen")):
+                n = normaliseer_mengsel_zoekterm(v)
+                if n:
+                    mengsels_op_naam_lijst.setdefault(n, []).append(rij)
+
+    conflicten_per_sleutel: dict[str, dict] = {}
+    for norm_term, display_term in termen_op_norm.items():
+        for rij in mengsels_op_naam_lijst.get(norm_term) or []:
+            andere_sleutel = str(rij.get("sleutel") or "").strip()
+            if eigen_clean and andere_sleutel == eigen_clean:
+                continue
+            if andere_sleutel not in conflicten_per_sleutel:
+                conflicten_per_sleutel[andere_sleutel] = {
+                    "sleutel": andere_sleutel,
+                    "productnaam": str(rij.get("productnaam") or "").strip(),
+                    "leverancier": str(rij.get("leverancier") or "Onbekende leverancier").strip(),
+                    "revisiedatum": rij.get("revisiedatum"),
+                    "gedeelde_termen": [],
+                    "rij": rij,
+                }
+            if display_term not in conflicten_per_sleutel[andere_sleutel]["gedeelde_termen"]:
+                conflicten_per_sleutel[andere_sleutel]["gedeelde_termen"].append(display_term)
+
+    return list(conflicten_per_sleutel.values())
 
 
 def zoek_bibliotheek_match_voor_stof(
@@ -423,18 +529,42 @@ def zoek_bibliotheek_match_voor_stof(
 ) -> Optional[dict]:
     """
     Zoekt de opgeslagen bibliotheek-SDS voor een stof in Tab 2:
-    - Eerst op mengselnaam/synoniem (via `normaliseer_mengsel_zoekterm`)
-    - Alleen bij geldig CAS en GEEN SOFOS-kit/-mengsel op `zuivere_stoffen[cas]`
+    1) Exacte match op `sleutel` (`msds_sleutel` / `sleutel`)
+    2) Exacte match op volledige `productnaam`
+    3) Genormaliseerde mengselnaam of synoniem (`mengsels_op_naam`, best gerankte kandidaat)
+    4) Alleen bij geldig CAS en GEEN SOFOS-kit/-mengsel op `zuivere_stoffen[cas]`
     """
     if not bibliotheek:
         return None
 
+    mengsels = bibliotheek.get("mengsels") or {}
+
+    # 1) Exacte match op sleutel indien bekend op de stof-rij
+    if stof_rij is not None and hasattr(stof_rij, "get"):
+        for key_col in ("msds_sleutel", "sleutel"):
+            rij_sleutel = stof_rij.get(key_col)
+            if rij_sleutel and str(rij_sleutel) in mengsels:
+                return mengsels[str(rij_sleutel)]
+
+    # 2) Exacte match op volledige productnaam (voorrang boven gedeelde synoniemen)
+    stofnaam_clean = str(stofnaam or "").strip().lower()
+    if stofnaam_clean and mengsels:
+        exacte_matches = [
+            rij
+            for rij in mengsels.values()
+            if str(rij.get("productnaam") or "").strip().lower() == stofnaam_clean
+        ]
+        if exacte_matches:
+            return sorteer_mengsel_kandidaten(exacte_matches)[0]
+
+    # 3) Genormaliseerde naam / synoniem (best gerankte kandidaat)
     mengsels_op_naam = bibliotheek.get("mengsels_op_naam") or {}
     for variant in (stofnaam, strip_merk_prefix(stofnaam)):
         norm_key = normaliseer_mengsel_zoekterm(variant)
         if norm_key and norm_key in mengsels_op_naam:
             return mengsels_op_naam[norm_key]
 
+    # 4) Zuivere stof op geldig CAS (met SOFOS-kit-beveiliging)
     if cas_nummer is None and stof_rij is not None and hasattr(stof_rij, "get"):
         cas_nummer = stof_rij.get("CAS-NUMMER", "")
     cas_clean = schoon_cas_nummer(cas_nummer)

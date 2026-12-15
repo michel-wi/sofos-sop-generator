@@ -21,13 +21,16 @@ from modules.msds_bibliotheek import (
     parse_synoniemen,
     sds_rij_naar_analyse_resultaat,
     sla_msds_op,
+    sorteer_mengsel_kandidaten,
     strip_merk_prefix,
+    vind_synoniem_conflicten,
     werk_synoniemen_bij,
     wis_msds_bibliotheek_cache,
     zoek_bibliotheek_match_voor_stof,
 )
 from modules.msds_reader import SdsAnalyseResultaat, analyseer_sds_pdf
 from modules.nlp import vind_stoffen_in_tekst
+from modules.ui.tab_protocol import bouw_som_rekenpercentages_melding
 
 
 class _FakeQuery:
@@ -612,6 +615,132 @@ class TestMsdsReaderNieuweMetadata(unittest.TestCase):
             res.voorgestelde_synoniemen,
             ["Phenol/Chloroform/Isoamyl alcohol", "fenol/chloroform/isoamylalcohol"],
         )
+
+
+class TestMeerdereLeveranciersEnConflicten(unittest.TestCase):
+    def setUp(self):
+        wis_msds_bibliotheek_cache()
+        self.carl_roth_rij = {
+            "sleutel": "mengsel:phenol-chloroform-isoamyl-alcohol|carl-roth",
+            "cas_nummer": None,
+            "productnaam": "ROTI®-Phenol/Chloroform/Isoamyl alcohol",
+            "type_product": "mengsel",
+            "leverancier": "Carl Roth",
+            "revisiedatum": "2025-12-19",
+            "bijgewerkt_op": "2025-12-20T10:00:00+00:00",
+            "dampspanning_hpa": None,
+            "vlampunt_c": 80.0,
+            "h_zinnen_sds": "H301, H314, H351",
+            "h_zinnen_afgeleid_uit_tekst": False,
+            "synoniemen": "Phenol/Chloroform/Isoamyl alcohol, SEVAG",
+            "componenten_json": [],
+        }
+        self.fisher_rij = {
+            "sleutel": "mengsel:phenol-chloroform-isoamyl-alcohol|fisher-scientific",
+            "cas_nummer": None,
+            "productnaam": "Fisher BioReagents™ Phenol/Chloroform/Isoamyl Alcohol",
+            "type_product": "mengsel",
+            "leverancier": "Fisher Scientific",
+            "revisiedatum": "2026-01-10",
+            "bijgewerkt_op": "2026-01-11T10:00:00+00:00",
+            "dampspanning_hpa": None,
+            "vlampunt_c": None,
+            "h_zinnen_sds": "H301, H314, H351",
+            "h_zinnen_afgeleid_uit_tekst": True,
+            "synoniemen": "Phenol/Chloroform/Isoamyl alcohol, SEVAG",
+            "componenten_json": [],
+        }
+        # Fisher staat opzettelijk vóór Carl Roth in de database om ranking te verifiëren
+        self.sb = _FakeSupabase(initial_rows=[self.fisher_rij, self.carl_roth_rij])
+        self.bibliotheek = laad_msds_bibliotheek(self.sb)
+
+    def test_gedeeld_synoniem_behoudt_beide_leveranciers_met_carl_roth_op_positie_0(self):
+        sevag_lijst = self.bibliotheek["mengsels_op_naam_lijst"]["sevag"]
+        self.assertEqual(len(sevag_lijst), 2)
+        self.assertEqual(sevag_lijst[0]["leverancier"], "Carl Roth")
+        self.assertEqual(sevag_lijst[1]["leverancier"], "Fisher Scientific")
+
+        # Backwards-compatible mengsels_op_naam wijst naar best gerankte kandidaat (Carl Roth)
+        self.assertEqual(self.bibliotheek["mengsels_op_naam"]["sevag"]["leverancier"], "Carl Roth")
+        self.assertEqual(
+            self.bibliotheek["mengsels_op_naam"]["phenol/chloroform/isoamylalcohol"]["leverancier"],
+            "Carl Roth",
+        )
+
+        # Directe sorteerhelper-check
+        gesorteerd = sorteer_mengsel_kandidaten([self.fisher_rij, self.carl_roth_rij])
+        self.assertEqual(gesorteerd[0]["sleutel"], self.carl_roth_rij["sleutel"])
+
+    def test_vind_synoniem_conflicten_meldt_andere_leverancier_en_negeert_eigen_sleutel(self):
+        # Nieuwe of andere leverancier met synoniem SEVAG -> meldt beide bestaande leveranciers
+        conflicten_nieuw = vind_synoniem_conflicten(
+            self.bibliotheek,
+            "UltraPure™ Phenol/Chloroform/Isoamyl alcohol",
+            "SEVAG",
+            eigen_sleutel="mengsel:phenol-chloroform-isoamyl-alcohol|invitrogen",
+        )
+        self.assertEqual(len(conflicten_nieuw), 2)
+        leveranciers = {c["leverancier"] for c in conflicten_nieuw}
+        self.assertEqual(leveranciers, {"Carl Roth", "Fisher Scientific"})
+
+        # Bij update van Carl Roth zelf wordt Carl Roth genegeerd, maar Fisher wél gemeld
+        conflicten_update = vind_synoniem_conflicten(
+            self.bibliotheek,
+            self.carl_roth_rij["productnaam"],
+            "Phenol/Chloroform/Isoamyl alcohol, SEVAG",
+            eigen_sleutel=self.carl_roth_rij["sleutel"],
+        )
+        self.assertEqual(len(conflicten_update), 1)
+        self.assertEqual(conflicten_update[0]["leverancier"], "Fisher Scientific")
+        self.assertIn("SEVAG", conflicten_update[0]["gedeelde_termen"])
+
+    def test_exacte_fisher_match_kiest_fisher_en_sevag_protocolmatch_biedt_beide_aan(self):
+        # Exacte productnaam van Fisher in Tab 2 kiest nog steeds Fisher (ondanks lagere datakwaliteit)
+        match_fisher = zoek_bibliotheek_match_voor_stof(
+            self.bibliotheek,
+            {},
+            "Fisher BioReagents™ Phenol/Chloroform/Isoamyl Alcohol",
+        )
+        self.assertIsNotNone(match_fisher)
+        self.assertEqual(match_fisher["leverancier"], "Fisher Scientific")
+
+        # Gedeeld synoniem SEVAG in Tab 2 zonder specifieke leverancier kiest meest complete SDS (Carl Roth)
+        match_sevag = zoek_bibliotheek_match_voor_stof(self.bibliotheek, {}, "SEVAG")
+        self.assertIsNotNone(match_sevag)
+        self.assertEqual(match_sevag["leverancier"], "Carl Roth")
+
+        # Protocolmatch op SEVAG groepeert beide leveranciers met Carl Roth als standaardkeuze (index 0)
+        df_leeg = pd.DataFrame(columns=["SORTEERNAAM NL", "CAS-NUMMER", "H-ZINNEN (TEKST)", "CMR"])
+        stoffen, mengsels = vind_stoffen_in_tekst(
+            "Voeg 500 uL SEVAG toe aan het monster.",
+            df_leeg,
+            {},
+            msds_bibliotheek=self.bibliotheek,
+            return_mengsels=True,
+        )
+        self.assertEqual(stoffen, [])
+        self.assertEqual(len(mengsels), 1)
+        self.assertEqual(mengsels[0]["gematchte_tekst"], "SEVAG")
+        self.assertEqual(mengsels[0]["rij"]["leverancier"], "Carl Roth")
+        self.assertEqual(len(mengsels[0]["kandidaten"]), 2)
+        self.assertEqual(
+            [k["leverancier"] for k in mengsels[0]["kandidaten"]],
+            ["Carl Roth", "Fisher Scientific"],
+        )
+
+    def test_bouw_som_rekenpercentages_melding(self):
+        self.assertIsNone(bouw_som_rekenpercentages_melding([]))
+        self.assertIsNone(bouw_som_rekenpercentages_melding([50.0, 50.0]))
+        self.assertIsNone(bouw_som_rekenpercentages_melding([30.0, 40.0]))
+
+        melding_115 = bouw_som_rekenpercentages_melding([50.0, 50.0, 15.0])
+        self.assertIsNotNone(melding_115)
+        self.assertIn("115%", melding_115)
+        self.assertIn("worst-case bovengrenzen uit Rubriek 3", melding_115)
+
+        melding_115_5 = bouw_som_rekenpercentages_melding([60.0, 55.5])
+        self.assertIsNotNone(melding_115_5)
+        self.assertIn("115,5%", melding_115_5)
 
 
 if __name__ == "__main__":
