@@ -26,6 +26,9 @@ def render_tab_sop(gekozen_stoffen, beoordelingen):
 
     st.markdown("---")
     st.markdown("### 2. Chemische Risicobeoordelingen / Chemical Risk Assessments")
+    st.info(
+        "♻️ **Mengselregel afvalverwerking:** Een mengsel of reactieoplossing gaat altijd in zijn geheel in het afvalvat van de strengste aanwezige categorie."
+    )
     if not gekozen_stoffen:
         st.markdown("*Geen stoffen geselecteerd. / No substances selected.*")
 
@@ -76,7 +79,11 @@ def render_tab_sop(gekozen_stoffen, beoordelingen):
         st.markdown(
             f"**STOP-strategie / strategy:** Substitutie / Substitution: *{b['sub']}* | Technisch / Technical: *{b['tech']}* | Organisatorisch / Organizational: *{b['org']}* | PBM / PPE: *{b['pbm']}*"
         )
-        st.markdown(f"**Afvalverwerking / Waste Disposal:** ♻️ *{b['afval']}*")
+        afval_reden = b.get("afval_reden")
+        if afval_reden:
+            st.markdown(f"**Afvalverwerking / Waste Disposal:** ♻️ *{b['afval']}* — {afval_reden}")
+        else:
+            st.markdown(f"**Afvalverwerking / Waste Disposal:** ♻️ *{b['afval']}*")
         st.write("")
 
     st.markdown("---")

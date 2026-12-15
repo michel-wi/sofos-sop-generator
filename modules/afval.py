@@ -463,3 +463,137 @@ def bepaal_afvalcategorie(stofnaam, h_zinnen, cas_nummer, vlampunt_c: float | No
         return bepaal_cat3_of_3a(cas_clean, h_codes, vlampunt_c=vlampunt_c)
 
     return CAT_7
+
+
+_MENGSEL_AFVAL_PRIORITEIT: dict[str, int] = {
+    CAT_6: 60,
+    CAT_5: 50,
+    CAT_4: 40,
+    CAT_3: 30,
+    CAT_3A: 20,
+    CAT_1: 10,
+    CAT_2: 10,
+    CAT_7: 0,
+}
+
+
+def _h_zinnen_naar_tekst(h_zinnen) -> str:
+    if h_zinnen is None:
+        return ""
+    if isinstance(h_zinnen, (list, tuple, set)):
+        return ", ".join(str(item).strip() for item in h_zinnen if item is not None and not pd.isna(item))
+    if pd.isna(h_zinnen):
+        return ""
+    return str(h_zinnen).strip()
+
+
+def bepaal_mengsel_afvalcategorie(
+    mengselnaam,
+    mengsel_h_zinnen,
+    componenten_lijst,
+    vlampunt_c: float | None = None,
+) -> tuple[str, str]:
+    """
+    Bepaalt de afvalcategorie van een als geheel opgenomen mengsel volgens de
+    UU-strengste-componentregel, inclusief 2%-halogeengrens en vlampuntcontrole.
+    """
+    mengsel_h_str = _h_zinnen_naar_tekst(mengsel_h_zinnen)
+    mengsel_naam_str = _schoon_tekst(mengselnaam)
+
+    # 1) Toets eerst het mengsel zelf (Rubriek 2 / naam) — Categorie 6 wint direct
+    mengsel_eigen_cat = bepaal_afvalcategorie(mengsel_naam_str, mengsel_h_str, "", vlampunt_c=vlampunt_c)
+    if mengsel_eigen_cat == CAT_6:
+        return CAT_6, "Bepaald door mengselgevaren (Rubriek 2 / productnaam)"
+
+    # 2) Bepaal per relevante component de afvalcategorie via bestaande logica
+    component_resultaten: list[dict] = []
+    alle_comp_h_codes: set[str] = extraheer_h_codes(mengsel_h_str)
+
+    for comp in componenten_lijst or []:
+        if isinstance(comp, dict):
+            comp_naam = _schoon_tekst(comp.get("naam"))
+            comp_cas = schoon_cas_nummer(comp.get("cas_nummer"))
+            comp_h_raw = comp.get("h_zinnen")
+            comp_pct_raw = comp.get("concentratie_pct")
+        else:
+            comp_naam = _schoon_tekst(getattr(comp, "naam", ""))
+            comp_cas = schoon_cas_nummer(getattr(comp, "cas_nummer", ""))
+            comp_h_raw = getattr(comp, "h_zinnen", None)
+            comp_pct_raw = getattr(comp, "concentratie_pct", None)
+
+        comp_h_str = _h_zinnen_naar_tekst(comp_h_raw)
+        comp_h_codes = extraheer_h_codes(comp_h_str)
+        alle_comp_h_codes |= comp_h_codes
+
+        comp_pct: float | None = None
+        if comp_pct_raw is not None and not (not isinstance(comp_pct_raw, (int, float)) and pd.isna(comp_pct_raw)):
+            try:
+                if not pd.isna(comp_pct_raw):
+                    comp_pct = float(comp_pct_raw)
+            except (TypeError, ValueError):
+                comp_pct = None
+
+        if not comp_naam and not is_geldig_cas(comp_cas) and not comp_h_codes:
+            continue
+
+        cat = bepaal_afvalcategorie(comp_naam, comp_h_str, comp_cas)
+        label = f"{comp_naam} ({comp_cas})" if (comp_naam and is_geldig_cas(comp_cas)) else (comp_naam or comp_cas)
+        component_resultaten.append(
+            {
+                "label": label,
+                "cas": comp_cas,
+                "h_codes": comp_h_codes,
+                "pct": comp_pct,
+                "cat": cat,
+            }
+        )
+
+    # 3) 2%-halogeengrens op Categorie 4-componenten
+    cat4_items = [item for item in component_resultaten if item["cat"] == CAT_4]
+    halogeen_onder_grens_note = ""
+    if cat4_items:
+        alle_pct_bekend = all(item["pct"] is not None for item in cat4_items)
+        totaal_cat4_pct = sum(float(item["pct"]) for item in cat4_items) if alle_pct_bekend else None
+        if alle_pct_bekend and totaal_cat4_pct is not None and totaal_cat4_pct < 2.0:
+            for item in cat4_items:
+                item["cat"] = bepaal_cat3_of_3a(item["cas"], item["h_codes"], vlampunt_c=vlampunt_c)
+            halogeen_onder_grens_note = (
+                f"halogeencomponenten totaal {totaal_cat4_pct:g}% (< 2%-halogeengrens)"
+            )
+
+    # 4) Strengste-component-prioriteit
+    herkende = [item for item in component_resultaten if item["cat"] != CAT_7]
+    if not herkende:
+        if mengsel_eigen_cat != CAT_7:
+            return mengsel_eigen_cat, "Bepaald door algemene mengseleigenschappen (Rubriek 2/9)"
+        return CAT_7, "Geen componenten herkend met een eenduidige afvalcategorie"
+
+    max_prio = max(_MENGSEL_AFVAL_PRIORITEIT.get(item["cat"], 0) for item in herkende)
+
+    # Zowel Cat 1 als Cat 2 zonder zwaardere categorie -> veilig terugvallen op Cat 7
+    aanwezige_cats = {item["cat"] for item in herkende}
+    if max_prio == 10 and CAT_1 in aanwezige_cats and CAT_2 in aanwezige_cats:
+        return (
+            CAT_7,
+            "Mengsel bevat zowel anorganische zuren (Cat 1) als alkalische componenten (Cat 2) zonder zwaardere categorie",
+        )
+
+    leidend = next(item for item in herkende if _MENGSEL_AFVAL_PRIORITEIT.get(item["cat"], 0) == max_prio)
+    gekozen_cat = leidend["cat"]
+
+    # 5) Extra vlampuntcheck bij Categorie 3 / 3A
+    if gekozen_cat in (CAT_3, CAT_3A) and vlampunt_c is not None:
+        try:
+            if not pd.isna(vlampunt_c):
+                vp = float(vlampunt_c)
+                if vp <= 60.0:
+                    gekozen_cat = CAT_3
+                elif not (alle_comp_h_codes & ONTVLAMBAAR_HZINNEN):
+                    gekozen_cat = CAT_3A
+        except (TypeError, ValueError):
+            pass
+
+    reden = f"Bepaald door strengste component: {leidend['label']}"
+    if halogeen_onder_grens_note:
+        reden = f"{reden} ({halogeen_onder_grens_note})"
+    return gekozen_cat, reden

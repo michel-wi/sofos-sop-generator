@@ -2,6 +2,20 @@ import streamlit as st
 
 from modules.berekeningen import check_cmr_status
 from modules.database import sla_handmatige_stof_op
+from modules.msds_bibliotheek import (
+    download_msds_pdf_cached,
+    format_synoniemen,
+    is_geldig_cas,
+    laad_msds_bibliotheek,
+    maak_mengsel_sleutel,
+    maak_pdf_pad,
+    maak_zuivere_stof_sleutel,
+    parse_synoniemen,
+    sds_rij_naar_analyse_resultaat,
+    sla_msds_op,
+    strip_merk_prefix,
+    werk_synoniemen_bij,
+)
 from modules.msds_reader import (
     SdsAnalyseResultaat,
     analyseer_sds_pdf,
@@ -36,6 +50,22 @@ def _format_kandidaat_label(kandidaat: dict) -> str:
     return naam
 
 
+def _format_mengsel_optie_label(rij: dict) -> str:
+    naam = str(rij.get("productnaam") or "Onbekend mengsel").strip()
+    lev = str(rij.get("leverancier") or "").strip()
+    rev = str(rij.get("revisiedatum") or "").strip()
+    syns = format_synoniemen(rij.get("synoniemen"))
+
+    label = naam
+    if lev:
+        label += f" — {lev}"
+    if rev:
+        label += f" ({rev})"
+    if syns:
+        label += f" ({syns})"
+    return label
+
+
 def _sla_stof_optioneel_op(supabase_client, naam: str, cas: str, h_tekst: str, cmr_str: str, orig: str = "") -> bool:
     if not supabase_client:
         return False
@@ -46,24 +76,188 @@ def _sla_stof_optioneel_op(supabase_client, naam: str, cas: str, h_tekst: str, c
         return False
 
 
+def _laad_mengsel_uit_bibliotheek_in_controlescherm(rij: dict):
+    resultaat = sds_rij_naar_analyse_resultaat(rij)
+    st.session_state["tab1_sds_result"] = resultaat
+    st.session_state["tab1_sds_filename"] = rij.get("pdf_pad") or f"{resultaat.productnaam} (SDS-bibliotheek)"
+    st.session_state["tab1_sds_pdf_bytes"] = None
+    st.session_state["tab1_sds_bron"] = "bibliotheek"
+    st.session_state["tab1_sds_bibliotheek_rij"] = rij
+    st.session_state["tab1_sds_expander_open"] = True
+    st.session_state["tab1_sds_run_id"] = st.session_state.get("tab1_sds_run_id", 0) + 1
+    st.session_state.pop("tab1_sds_pdf_opgehaald_pad", None)
+
+
+def _bouw_vooringevulde_synoniemen(resultaat: SdsAnalyseResultaat, bibliotheek: dict, bib_rij: dict | None) -> str:
+    if bib_rij is not None:
+        return format_synoniemen(bib_rij.get("synoniemen"))
+
+    kandidaten: list[str] = []
+    if resultaat.type_product == "mengsel":
+        merkvrij = strip_merk_prefix(resultaat.productnaam)
+        if merkvrij and merkvrij.lower() != resultaat.productnaam.strip().lower():
+            kandidaten.append(merkvrij)
+        kandidaten.extend(resultaat.voorgestelde_synoniemen or [])
+    else:
+        cas_clean = (resultaat.cas_nummer or "").strip()
+        bestaande = (bibliotheek.get("zuivere_stoffen") or {}).get(cas_clean) if is_geldig_cas(cas_clean) else None
+        if bestaande:
+            kandidaten.extend(parse_synoniemen(bestaande.get("synoniemen")))
+        kandidaten.extend(resultaat.voorgestelde_synoniemen or [])
+
+    return format_synoniemen(kandidaten)
+
+
+def _sla_zuivere_stof_in_bibliotheek_op(
+    supabase_client,
+    resultaat: SdsAnalyseResultaat,
+    cas_voor_opslag: str,
+    synoniemen_tekst: str,
+    pdf_bytes: bytes | None,
+    productnaam_override: str | None = None,
+) -> tuple[bool, str | None]:
+    if not supabase_client:
+        return False, "Geen Supabase-verbinding beschikbaar."
+    if not is_geldig_cas(cas_voor_opslag):
+        return False, "Geen geldig CAS-nummer voor opslag in de centrale SDS-bibliotheek."
+    sleutel = maak_zuivere_stof_sleutel(cas_voor_opslag)
+    try:
+        sla_msds_op(
+            supabase_client,
+            sleutel,
+            {
+                "cas_nummer": cas_voor_opslag,
+                "productnaam": (productnaam_override or resultaat.productnaam).strip(),
+                "catalogusnummer": resultaat.catalogusnummer,
+                "type_product": "zuivere_stof",
+                "dampspanning_hpa": resultaat.dampspanning_hpa,
+                "is_vast": bool(resultaat.is_vast),
+                "vlampunt_c": resultaat.vlampunt_c,
+                "oel_mg_m3": resultaat.oel_mg_m3,
+                "h_zinnen_sds": resultaat.h_zinnen,
+                "is_cmr_sds": check_cmr_status(resultaat.h_zinnen, ""),
+                "h_zinnen_afgeleid_uit_tekst": bool(resultaat.h_zinnen_afgeleid_uit_tekst),
+                "componenten_json": [],
+                "leverancier": resultaat.leverancier,
+                "revisiedatum": resultaat.revisiedatum,
+                "synoniemen": synoniemen_tekst,
+            },
+            pdf_bytes=pdf_bytes,
+        )
+        return True, None
+    except Exception as exc:
+        return False, str(exc)
+
+
+def _sla_mengsel_in_bibliotheek_op(
+    supabase_client,
+    resultaat: SdsAnalyseResultaat,
+    componenten_payload: list[dict],
+    synoniemen_tekst: str,
+    pdf_bytes: bytes | None,
+    bestaande_rij: dict | None = None,
+) -> tuple[bool, str | None]:
+    if not supabase_client:
+        return False, "Geen Supabase-verbinding beschikbaar."
+    sleutel = (
+        str(bestaande_rij["sleutel"])
+        if bestaande_rij and bestaande_rij.get("sleutel")
+        else maak_mengsel_sleutel(resultaat.productnaam, resultaat.leverancier, resultaat.catalogusnummer)
+    )
+    try:
+        sla_msds_op(
+            supabase_client,
+            sleutel,
+            {
+                "cas_nummer": None,
+                "productnaam": resultaat.productnaam.strip(),
+                "catalogusnummer": resultaat.catalogusnummer,
+                "type_product": "mengsel",
+                "dampspanning_hpa": resultaat.dampspanning_hpa,
+                "is_vast": bool(resultaat.is_vast),
+                "vlampunt_c": resultaat.vlampunt_c,
+                "oel_mg_m3": resultaat.oel_mg_m3,
+                "h_zinnen_sds": resultaat.h_zinnen,
+                "is_cmr_sds": check_cmr_status(resultaat.h_zinnen, ""),
+                "h_zinnen_afgeleid_uit_tekst": bool(resultaat.h_zinnen_afgeleid_uit_tekst),
+                "componenten_json": componenten_payload,
+                "leverancier": resultaat.leverancier,
+                "revisiedatum": resultaat.revisiedatum,
+                "pdf_pad": (bestaande_rij or {}).get("pdf_pad"),
+                "synoniemen": synoniemen_tekst,
+            },
+            pdf_bytes=pdf_bytes,
+        )
+        return True, None
+    except Exception as exc:
+        return False, str(exc)
+
+
+def _render_opgeslagen_pdf_download(supabase_client, bib_rij: dict | None, run_id: int):
+    if not bib_rij or not bib_rij.get("pdf_pad") or not supabase_client:
+        return
+    pdf_pad = str(bib_rij["pdf_pad"])
+    opgehaald_key = f"tab1_sds_pdf_bytes_cached_{run_id}"
+    if st.button("📄 Opgeslagen SDS-PDF ophalen", key=f"tab1_sds_fetch_pdf_{run_id}"):
+        try:
+            st.session_state[opgehaald_key] = download_msds_pdf_cached(supabase_client, pdf_pad)
+        except Exception as exc:
+            st.error(f"Kon SDS-PDF niet downloaden: {exc}")
+
+    opgehaalde_bytes = st.session_state.get(opgehaald_key)
+    if opgehaalde_bytes:
+        bestandsnaam = pdf_pad.split("/")[-1] or maak_pdf_pad(bib_rij.get("sleutel", "sds"))
+        st.download_button(
+            "⬇️ Download opgeslagen SDS-PDF",
+            data=opgehaalde_bytes,
+            file_name=bestandsnaam,
+            mime="application/pdf",
+            key=f"tab1_sds_dl_pdf_{run_id}",
+        )
+
+
 def _render_sds_controlescherm(
     resultaat: SdsAnalyseResultaat,
     bestandsnaam: str,
     run_id: int,
     df_stoffen,
     supabase_client,
+    bibliotheek: dict,
 ):
+    bron = st.session_state.get("tab1_sds_bron", "upload")
+    bib_rij = st.session_state.get("tab1_sds_bibliotheek_rij")
+    pdf_bytes = st.session_state.get("tab1_sds_pdf_bytes")
+
     st.markdown("---")
     top_col1, top_col2 = st.columns([4, 1])
     with top_col1:
         type_label = "Zuivere stof / Pure substance" if resultaat.type_product == "zuivere_stof" else "Mengsel / Mixture"
         st.subheader(f"Controlescherm SDS: {resultaat.productnaam}")
-        st.caption(f"Bestand: `{bestandsnaam}` | Type (Rubriek 3): **{type_label}**")
+        meta_parts = [f"Bestand: `{bestandsnaam}`", f"Type (Rubriek 3): **{type_label}**"]
+        if resultaat.leverancier:
+            meta_parts.append(f"Leverancier: **{resultaat.leverancier}**")
+        if resultaat.catalogusnummer:
+            meta_parts.append(f"Cat.nr.: `{resultaat.catalogusnummer}`")
+        if resultaat.revisiedatum:
+            meta_parts.append(f"Revisie: **{resultaat.revisiedatum}**")
+        st.caption(" | ".join(meta_parts))
     with top_col2:
-        if st.button("Wissen / Clear", key=f"tab1_sds_clear_{run_id}"):
-            st.session_state.pop("tab1_sds_result", None)
-            st.session_state.pop("tab1_sds_filename", None)
+        if st.button("Sluiten / Close", key=f"tab1_sds_clear_{run_id}"):
+            for sleutel in (
+                "tab1_sds_result",
+                "tab1_sds_filename",
+                "tab1_sds_pdf_bytes",
+                "tab1_sds_bron",
+                "tab1_sds_bibliotheek_rij",
+                "tab1_sds_pdf_opgehaald_pad",
+                "tab1_sds_vorige_mengsel_select",
+                "tab1_sds_expander_open",
+            ):
+                st.session_state.pop(sleutel, None)
             st.rerun()
+
+    if bron == "bibliotheek" and bib_rij and bib_rij.get("pdf_pad"):
+        _render_opgeslagen_pdf_download(supabase_client, bib_rij, run_id)
 
     h_zinnen_top = ", ".join(resultaat.h_zinnen) if resultaat.h_zinnen else "Geen"
     agg_label = "Vaste stof / Solid" if resultaat.is_vast else "Vloeistof / Liquid"
@@ -90,6 +284,14 @@ def _render_sds_controlescherm(
         )
         if resultaat.h_zinnen_afgeleid_uit_tekst:
             st.caption("ℹ️ *H-zinnen afgeleid uit US OSHA/GHS-gevarenzinnen — controleer a.u.b.*")
+
+        syn_standaard = _bouw_vooringevulde_synoniemen(resultaat, bibliotheek, bib_rij)
+        synoniemen_tekst = st.text_input(
+            "Synoniemen / labnamen (komma-gescheiden)",
+            value=syn_standaard,
+            placeholder="bijv. EtOH, MeOH, absolute alcohol",
+            key=f"tab1_sds_syn_pure_{run_id}",
+        )
 
         db_match = koppel_component_aan_database(resultaat.cas_nummer, resultaat.productnaam, df_stoffen)
         if db_match:
@@ -125,6 +327,17 @@ def _render_sds_controlescherm(
                     + " | ".join(behouden_delen)
                 )
 
+            cas_opslag = (resultaat.cas_nummer or db_match.get("cas_nummer") or "").strip()
+            kan_opslaan_bib = bool(supabase_client) and is_geldig_cas(cas_opslag)
+            opt_save_bib = st.checkbox(
+                "Gecontroleerde gegevens + SDS-PDF opslaan in centrale SDS-bibliotheek",
+                value=kan_opslaan_bib,
+                disabled=not kan_opslaan_bib,
+                key=f"tab1_sds_save_bib_pure_{run_id}",
+            )
+            if not is_geldig_cas(cas_opslag):
+                st.caption("ℹ️ *Geen geldig CAS-nummer — opslaan in centrale SDS-bibliotheek is uitgeschakeld.*")
+
             if st.button(
                 "✅ Toevoegen aan selectie & vooraf invullen voor Tab 2",
                 type="primary",
@@ -138,8 +351,26 @@ def _render_sds_controlescherm(
                     "dampspanning_hpa": resultaat.dampspanning_hpa,
                     "concentratie_pct": float(zuiver_conc),
                     "vlampunt_c": resultaat.vlampunt_c,
+                    "h_zinnen_afgeleid_uit_tekst": bool(resultaat.h_zinnen_afgeleid_uit_tekst),
                 }
-                st.session_state["tab1_sds_feedback"] = f"'{doel_naam}' toegevoegd aan selectie en vooraf ingevuld voor Tab 2."
+                bib_msg = ""
+                if opt_save_bib:
+                    ok_bib, err_bib = _sla_zuivere_stof_in_bibliotheek_op(
+                        supabase_client,
+                        resultaat,
+                        cas_opslag,
+                        synoniemen_tekst,
+                        pdf_bytes,
+                        productnaam_override=resultaat.productnaam or doel_naam,
+                    )
+                    bib_msg = (
+                        " Gegevens + SDS-PDF opgeslagen in centrale SDS-bibliotheek."
+                        if ok_bib
+                        else f" (Opslag in centrale SDS-bibliotheek mislukt: {err_bib})"
+                    )
+                st.session_state["tab1_sds_feedback"] = (
+                    f"'{doel_naam}' toegevoegd aan selectie en vooraf ingevuld voor Tab 2.{bib_msg}"
+                )
                 st.rerun()
         else:
             st.info("🆕 **Nieuwe stof (niet gevonden in SOFOS):** controleer de velden hieronder voordat je toevoegt.")
@@ -167,6 +398,16 @@ def _render_sds_controlescherm(
                     key=f"tab1_sds_new_cmr_{run_id}",
                 )
 
+            kan_opslaan_bib = bool(supabase_client) and is_geldig_cas(edit_cas.strip())
+            opt_save_bib = st.checkbox(
+                "Gecontroleerde gegevens + SDS-PDF opslaan in centrale SDS-bibliotheek",
+                value=kan_opslaan_bib,
+                disabled=not kan_opslaan_bib,
+                key=f"tab1_sds_save_bib_new_{run_id}",
+            )
+            if not is_geldig_cas(edit_cas.strip()):
+                st.caption("ℹ️ *Geen geldig CAS-nummer — opslaan in centrale SDS-bibliotheek is uitgeschakeld.*")
+
             btn_c1, btn_c2 = st.columns(2)
             with btn_c1:
                 if st.button(
@@ -187,6 +428,7 @@ def _render_sds_controlescherm(
                             "CMR": cmr_str,
                             "is_handmatig": True,
                             "original_name": "",
+                            "h_zinnen_afgeleid_uit_tekst": bool(resultaat.h_zinnen_afgeleid_uit_tekst),
                         }
                         opgeslagen = _sla_stof_optioneel_op(
                             supabase_client, naam_clean, edit_cas.strip(), h_norm, cmr_str, ""
@@ -197,14 +439,33 @@ def _render_sds_controlescherm(
                             "dampspanning_hpa": resultaat.dampspanning_hpa,
                             "concentratie_pct": float(zuiver_conc),
                             "vlampunt_c": resultaat.vlampunt_c,
+                            "h_zinnen_afgeleid_uit_tekst": bool(resultaat.h_zinnen_afgeleid_uit_tekst),
                         }
+                        bib_msg = ""
+                        if opt_save_bib:
+                            aangepast_res = resultaat.model_copy(
+                                update={"h_zinnen": normaliseer_h_zinnen(h_norm)}
+                            )
+                            ok_bib, err_bib = _sla_zuivere_stof_in_bibliotheek_op(
+                                supabase_client,
+                                aangepast_res,
+                                edit_cas.strip(),
+                                synoniemen_tekst,
+                                pdf_bytes,
+                                productnaam_override=naam_clean,
+                            )
+                            bib_msg = (
+                                " Ook opgeslagen in centrale SDS-bibliotheek."
+                                if ok_bib
+                                else f" (Centrale SDS-bibliotheek mislukt: {err_bib})"
+                            )
                         if opgeslagen:
                             st.session_state["tab1_sds_feedback"] = (
-                                f"'{naam_clean}' opgeslagen in handmatige_chemicalien en toegevoegd aan selectie."
+                                f"'{naam_clean}' opgeslagen in handmatige_chemicalien en toegevoegd aan selectie.{bib_msg}"
                             )
                         else:
                             st.session_state["tab1_sds_feedback"] = (
-                                f"'{naam_clean}' lokaal toegevoegd aan selectie (Supabase-opslag niet beschikbaar/mislukt)."
+                                f"'{naam_clean}' lokaal toegevoegd aan selectie (Supabase-opslag niet beschikbaar/mislukt).{bib_msg}"
                             )
                         st.rerun()
             with btn_c2:
@@ -225,6 +486,7 @@ def _render_sds_controlescherm(
                             "CMR": cmr_str,
                             "is_handmatig": True,
                             "original_name": "",
+                            "h_zinnen_afgeleid_uit_tekst": bool(resultaat.h_zinnen_afgeleid_uit_tekst),
                         }
                         _voeg_toe_aan_pending_selectie(naam_clean)
                         st.session_state["sds_prefill_pending"][naam_clean] = {
@@ -232,9 +494,28 @@ def _render_sds_controlescherm(
                             "dampspanning_hpa": resultaat.dampspanning_hpa,
                             "concentratie_pct": float(zuiver_conc),
                             "vlampunt_c": resultaat.vlampunt_c,
+                            "h_zinnen_afgeleid_uit_tekst": bool(resultaat.h_zinnen_afgeleid_uit_tekst),
                         }
+                        bib_msg = ""
+                        if opt_save_bib:
+                            aangepast_res = resultaat.model_copy(
+                                update={"h_zinnen": normaliseer_h_zinnen(h_norm)}
+                            )
+                            ok_bib, err_bib = _sla_zuivere_stof_in_bibliotheek_op(
+                                supabase_client,
+                                aangepast_res,
+                                edit_cas.strip(),
+                                synoniemen_tekst,
+                                pdf_bytes,
+                                productnaam_override=naam_clean,
+                            )
+                            bib_msg = (
+                                " Opgeslagen in centrale SDS-bibliotheek."
+                                if ok_bib
+                                else f" (Centrale SDS-bibliotheek mislukt: {err_bib})"
+                            )
                         st.session_state["tab1_sds_feedback"] = (
-                            f"'{naam_clean}' voor deze sessie toegevoegd aan selectie."
+                            f"'{naam_clean}' voor deze sessie toegevoegd aan selectie.{bib_msg}"
                         )
                         st.rerun()
         return
@@ -315,17 +596,76 @@ def _render_sds_controlescherm(
 
             component_keuzes.append((gekozen, comp, pct, gekozen_match))
 
+    # Synoniemen-veld (tussen de onderste component en de opslagvinkjes)
+    syn_standaard = _bouw_vooringevulde_synoniemen(resultaat, bibliotheek, bib_rij)
+    if bron == "bibliotheek" and bib_rij and bib_rij.get("sleutel"):
+        syn_col1, syn_col2 = st.columns([3, 1])
+        with syn_col1:
+            synoniemen_tekst = st.text_input(
+                "Synoniemen / labnamen (komma-gescheiden)",
+                value=syn_standaard,
+                placeholder="bijv. SEVAG, PCI, fenol/chloroform/isoamylalcohol",
+                key=f"tab1_sds_syn_mix_{run_id}",
+            )
+        with syn_col2:
+            st.markdown("<div style='height: 1.75rem;'></div>", unsafe_allow_html=True)
+            if st.button(
+                "Synoniemen bijwerken",
+                key=f"tab1_sds_update_syn_{run_id}",
+                disabled=not bool(supabase_client),
+            ):
+                try:
+                    bijgewerkt = werk_synoniemen_bij(supabase_client, bib_rij["sleutel"], synoniemen_tekst)
+                    bib_rij["synoniemen"] = bijgewerkt
+                    st.session_state["tab1_sds_bibliotheek_rij"] = bib_rij
+                    st.success(f"Synoniemen bijgewerkt: {bijgewerkt or '(leeg)'}")
+                except Exception as exc:
+                    st.error(f"Kon synoniemen niet bijwerken: {exc}")
+    else:
+        synoniemen_tekst = st.text_input(
+            "Synoniemen / labnamen (komma-gescheiden)",
+            value=syn_standaard,
+            placeholder="bijv. SEVAG, PCI, fenol/chloroform/isoamylalcohol",
+            key=f"tab1_sds_syn_mix_{run_id}",
+        )
+
+    opt_save_bib_mix = False
+    if bron != "bibliotheek":
+        kan_opslaan_mix = bool(supabase_client)
+        opt_save_bib_mix = st.checkbox(
+            "Gecontroleerde gegevens + SDS-PDF opslaan in centrale SDS-bibliotheek",
+            value=kan_opslaan_mix,
+            disabled=not kan_opslaan_mix,
+            key=f"tab1_sds_save_bib_mix_{run_id}",
+        )
+
     opt_save_new = st.checkbox(
         "Nieuwe (niet-SOFOS) componenten / mengsel ook opslaan in `handmatige_chemicalien`",
         value=False,
         key=f"tab1_sds_save_mix_db_{run_id}",
     )
 
+    st.caption(
+        "Tip: ontbreekt de dampdruk van het mengsel als geheel in Rubriek 9, dan is uitsplitsen naar losse componenten "
+        "meestal nodig voor een nauwkeurige blootstellingsberekening in Tab 2."
+    )
+
+    def _bouw_componenten_payload() -> list[dict]:
+        return [
+            {
+                "naam": comp.naam.strip(),
+                "cas_nummer": comp.cas_nummer,
+                "concentratie_tekst": comp.concentratie_tekst,
+                "concentratie_pct": float(pct),
+                "h_zinnen": normaliseer_h_zinnen(comp.h_zinnen),
+            }
+            for _gekozen, comp, pct, _db_match in component_keuzes
+        ]
+
     act_col1, act_col2 = st.columns(2)
     with act_col1:
         if st.button(
-            "Uitsplitsen naar losse componenten (aanbevolen)",
-            type="primary",
+            "Uitsplitsen naar losse componenten",
             disabled=not bool(resultaat.componenten),
             key=f"tab1_sds_split_mix_{run_id}",
         ):
@@ -366,15 +706,31 @@ def _render_sds_controlescherm(
                     "dampspanning_hpa": resultaat.dampspanning_hpa,
                     "concentratie_pct": float(pct),
                     "vlampunt_c": resultaat.vlampunt_c,
+                    "h_zinnen_afgeleid_uit_tekst": bool(resultaat.h_zinnen_afgeleid_uit_tekst),
                 }
                 toegevoegd.append(doel_naam)
 
             if toegevoegd:
+                bib_msg = ""
+                if opt_save_bib_mix:
+                    ok_bib, err_bib = _sla_mengsel_in_bibliotheek_op(
+                        supabase_client,
+                        resultaat,
+                        _bouw_componenten_payload(),
+                        synoniemen_tekst,
+                        pdf_bytes,
+                        bestaande_rij=bib_rij,
+                    )
+                    bib_msg = (
+                        " Mengsel + SDS-PDF opgeslagen in centrale SDS-bibliotheek."
+                        if ok_bib
+                        else f" (Opslag in centrale SDS-bibliotheek mislukt: {err_bib})"
+                    )
                 mengsel_naam = resultaat.productnaam.strip()
                 if mengsel_naam and mengsel_naam not in toegevoegd:
                     _verwijder_uit_pending_selectie(mengsel_naam)
                 st.session_state["tab1_sds_feedback"] = (
-                    f"Mengsel uitgesplitst en {len(toegevoegd)} component(en) toegevoegd: {', '.join(toegevoegd)}."
+                    f"Mengsel uitgesplitst en {len(toegevoegd)} component(en) toegevoegd: {', '.join(toegevoegd)}.{bib_msg}"
                 )
                 st.rerun()
             else:
@@ -388,12 +744,20 @@ def _render_sds_controlescherm(
             mengsel_naam = resultaat.productnaam.strip()
             h_tekst = ", ".join(resultaat.h_zinnen) if resultaat.h_zinnen else "Geen"
             cmr_str = "Aangevinkt" if check_cmr_status(resultaat.h_zinnen, "") else "Uitgevinkt"
+            componenten_payload = _bouw_componenten_payload()
+
             st.session_state["handmatige_stoffen_data"][mengsel_naam] = {
                 "CAS-NUMMER": resultaat.cas_nummer or "",
                 "H-ZINNEN (TEKST)": h_tekst,
                 "CMR": cmr_str,
                 "is_handmatig": True,
+                "is_mengsel": True,
                 "original_name": "",
+                "componenten_json": componenten_payload,
+                "leverancier": resultaat.leverancier,
+                "revisiedatum": resultaat.revisiedatum,
+                "pdf_pad": (bib_rij or {}).get("pdf_pad"),
+                "h_zinnen_afgeleid_uit_tekst": bool(resultaat.h_zinnen_afgeleid_uit_tekst),
             }
             if opt_save_new:
                 _sla_stof_optioneel_op(
@@ -404,14 +768,33 @@ def _render_sds_controlescherm(
                     cmr_str,
                     "",
                 )
+            bib_msg = ""
+            if opt_save_bib_mix:
+                ok_bib, err_bib = _sla_mengsel_in_bibliotheek_op(
+                    supabase_client,
+                    resultaat,
+                    componenten_payload,
+                    synoniemen_tekst,
+                    pdf_bytes,
+                    bestaande_rij=bib_rij,
+                )
+                bib_msg = (
+                    " Mengsel + SDS-PDF opgeslagen in centrale SDS-bibliotheek."
+                    if ok_bib
+                    else f" (Opslag in centrale SDS-bibliotheek mislukt: {err_bib})"
+                )
             _voeg_toe_aan_pending_selectie(mengsel_naam)
             st.session_state["sds_prefill_pending"][mengsel_naam] = {
                 "is_vast": bool(resultaat.is_vast),
                 "dampspanning_hpa": resultaat.dampspanning_hpa,
                 "concentratie_pct": 100.0,
                 "vlampunt_c": resultaat.vlampunt_c,
+                "componenten_json": componenten_payload,
+                "h_zinnen_afgeleid_uit_tekst": bool(resultaat.h_zinnen_afgeleid_uit_tekst),
             }
-            st.session_state["tab1_sds_feedback"] = f"Mengsel '{mengsel_naam}' als één geheel toegevoegd."
+            st.session_state["tab1_sds_feedback"] = (
+                f"Mengsel '{mengsel_naam}' als één geheel toegevoegd.{bib_msg}"
+            )
             st.rerun()
 
 
@@ -419,6 +802,8 @@ def render_tab_protocol(df_stoffen, supabase_client, weergave_dict, db_stoffen_l
     st.session_state.setdefault("sds_prefill_pending", {})
     st.session_state.setdefault("sds_sessie_overrides", {})
     st.session_state.setdefault("pending_selectie_stoffen", [])
+
+    bibliotheek = laad_msds_bibliotheek(supabase_client)
 
     st.header("Document of Protocol Analyseren / Analyze Document")
     upload_file = st.file_uploader("Upload PDF of TXT bestand / Upload file", type=['pdf', 'txt'])
@@ -440,26 +825,75 @@ def render_tab_protocol(df_stoffen, supabase_client, weergave_dict, db_stoffen_l
     if geanalyseerde_tekst:
         st.session_state['protocol_tekst'] = geanalyseerde_tekst
         if st.button("Analyseer Tekst / Analyze Text", type="primary"):
-            gevonden = vind_stoffen_in_tekst(
+            gevonden, herkende_mengsels = vind_stoffen_in_tekst(
                 geanalyseerde_tekst,
                 df_stoffen,
                 st.session_state['handmatige_stoffen_data'],
+                msds_bibliotheek=bibliotheek,
+                return_mengsels=True,
             )
-            if gevonden:
+            st.session_state["tab1_herkende_mengsels"] = herkende_mengsels
+            if gevonden or herkende_mengsels:
                 st.session_state['gevonden_stoffen'] = gevonden
                 for s in gevonden:
                     _voeg_toe_aan_pending_selectie(s)
-                st.session_state['nlp_gevonden_melding'] = (
-                    f"Gevonden stoffen / Found substances: {', '.join(gevonden)}"
-                )
+                if gevonden:
+                    st.session_state['nlp_gevonden_melding'] = (
+                        f"Gevonden stoffen / Found substances: {', '.join(gevonden)}"
+                    )
+                else:
+                    st.session_state['nlp_gevonden_melding'] = (
+                        f"{len(herkende_mengsels)} opgeslagen mengsel(s) herkend in de protocoltekst."
+                    )
                 st.rerun()
             else:
                 st.warning("Geen bekende stoffen gevonden. / No known substances found.")
 
-    with st.expander("📄 Stof of mengsel inlezen via SDS (PDF) / Import via SDS (PDF)"):
+    herkende_mengsels = st.session_state.get("tab1_herkende_mengsels") or []
+    for idx, hm in enumerate(herkende_mengsels):
+        hm_cols = st.columns([4, 1.3])
+        with hm_cols[0]:
+            st.info(
+                f"🧪 **Opgeslagen mengsel herkend** via `'{hm['gematchte_tekst']}'`: "
+                f"**{hm['productnaam']}**"
+            )
+        with hm_cols[1]:
+            if st.button(
+                "Open controlescherm",
+                key=f"tab1_open_herkend_mengsel_{idx}_{hm['sleutel']}",
+            ):
+                _laad_mengsel_uit_bibliotheek_in_controlescherm(hm["rij"])
+                st.rerun()
+
+    expander_open = bool(
+        st.session_state.get("tab1_sds_expander_open", False)
+        or "tab1_sds_result" in st.session_state
+    )
+    with st.expander("📄 Stof of mengsel inlezen via SDS (PDF) / Import via SDS (PDF)", expanded=expander_open):
         sds_feedback = st.session_state.pop("tab1_sds_feedback", None)
         if sds_feedback:
             st.success(sds_feedback)
+
+        opgeslagen_mengsels = bibliotheek.get("mengsels") or {}
+        if opgeslagen_mengsels:
+            mengsel_sleutels = [""] + list(opgeslagen_mengsels.keys())
+            gekozen_sleutel = st.selectbox(
+                "Of kies een eerder opgeslagen mengsel/kit uit de SDS-bibliotheek",
+                options=mengsel_sleutels,
+                format_func=lambda k: (
+                    "-- Selecteer opgeslagen mengsel/kit --"
+                    if not k
+                    else _format_mengsel_optie_label(opgeslagen_mengsels[k])
+                ),
+                key="tab1_sds_bib_mengsel_select",
+            )
+            vorige_selectie = st.session_state.get("tab1_sds_vorige_mengsel_select", "")
+            if gekozen_sleutel and gekozen_sleutel != vorige_selectie:
+                st.session_state["tab1_sds_vorige_mengsel_select"] = gekozen_sleutel
+                _laad_mengsel_uit_bibliotheek_in_controlescherm(opgeslagen_mengsels[gekozen_sleutel])
+                st.rerun()
+            elif not gekozen_sleutel and vorige_selectie:
+                st.session_state["tab1_sds_vorige_mengsel_select"] = ""
 
         sds_pdf = st.file_uploader(
             "Upload één leveranciers-SDS (PDF) / Upload one supplier SDS (PDF)",
@@ -469,9 +903,14 @@ def render_tab_protocol(df_stoffen, supabase_client, weergave_dict, db_stoffen_l
         if st.button("Analyseer SDS (PDF)", key="tab1_sds_analyse_btn", disabled=sds_pdf is None):
             with st.spinner("SDS-PDF analyseren met Gemini..."):
                 try:
-                    res = analyseer_sds_pdf(sds_pdf.getvalue())
+                    pdf_raw = sds_pdf.getvalue()
+                    res = analyseer_sds_pdf(pdf_raw)
                     st.session_state["tab1_sds_result"] = res
                     st.session_state["tab1_sds_filename"] = sds_pdf.name
+                    st.session_state["tab1_sds_pdf_bytes"] = pdf_raw
+                    st.session_state["tab1_sds_bron"] = "upload"
+                    st.session_state["tab1_sds_bibliotheek_rij"] = None
+                    st.session_state["tab1_sds_expander_open"] = True
                     st.session_state["tab1_sds_run_id"] = st.session_state.get("tab1_sds_run_id", 0) + 1
                 except Exception as exc:
                     st.error(f"Kon SDS niet analyseren: {exc}")
@@ -483,6 +922,7 @@ def render_tab_protocol(df_stoffen, supabase_client, weergave_dict, db_stoffen_l
                 st.session_state.get("tab1_sds_run_id", 0),
                 df_stoffen,
                 supabase_client,
+                bibliotheek,
             )
 
     st.markdown("---")

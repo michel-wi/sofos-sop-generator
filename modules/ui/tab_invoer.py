@@ -5,10 +5,23 @@ from modules.afval import (
     AFVAL_CATEGORIEEN,
     CAT_7,
     bepaal_afvalcategorie,
+    bepaal_mengsel_afvalcategorie,
     is_anorganisch_fosfaatzout,
     schoon_cas_nummer,
 )
 from modules.berekeningen import check_cmr_status
+from modules.msds_bibliotheek import (
+    download_msds_pdf_cached,
+    format_synoniemen,
+    is_geldig_cas,
+    is_sofos_mengsel_of_kit,
+    laad_msds_bibliotheek,
+    maak_mengsel_sleutel,
+    maak_pdf_pad,
+    maak_zuivere_stof_sleutel,
+    sla_msds_op,
+    zoek_bibliotheek_match_voor_stof,
+)
 from modules.msds_reader import (
     analyseer_sds_pdf,
     merge_sofos_met_sds,
@@ -25,9 +38,29 @@ def _format_behouden_sofos_tekst(merge_info: dict) -> str:
     return " | ".join(delen)
 
 
-def render_tab_invoer(gekozen_stoffen, df_stoffen):
+def _markeer_handmatig_aangepast(stof: str, veld: str):
+    aangepast = st.session_state.setdefault("sds_handmatig_aangepast", {})
+    velden = aangepast.setdefault(stof, set())
+    velden.add(veld)
+
+
+def _format_bib_infobalk(bib_sds: dict) -> str:
+    meta = []
+    if bib_sds.get("leverancier"):
+        meta.append(str(bib_sds["leverancier"]).strip())
+    if bib_sds.get("revisiedatum"):
+        meta.append(str(bib_sds["revisiedatum"]).strip())
+    meta_txt = f" ({' / '.join(meta)})" if meta else ""
+    return f"📚 **Opgeslagen SDS gevonden{meta_txt}** — gegevens automatisch ingevuld"
+
+
+def render_tab_invoer(gekozen_stoffen, df_stoffen, supabase_client=None):
     st.session_state.setdefault("sds_prefill_pending", {})
     st.session_state.setdefault("sds_sessie_overrides", {})
+    st.session_state.setdefault("sds_bib_toegepast", {})
+    st.session_state.setdefault("sds_handmatig_aangepast", {})
+
+    bibliotheek = laad_msds_bibliotheek(supabase_client)
 
     st.header("Stap 1-3: Basisgegevens & STOP-strategie / Basic Data & STOP Strategy")
 
@@ -67,16 +100,12 @@ def render_tab_invoer(gekozen_stoffen, df_stoffen):
         db_cmr = stof_data.get('CMR', '') if hasattr(stof_data, 'get') else ''
 
         sofos_is_cmr = check_cmr_status(h_zinnen_db, db_cmr)
-        override = st.session_state["sds_sessie_overrides"].get(stof)
-        effectieve_h_zinnen = (
-            override["h_zinnen_tekst"]
-            if override and override.get("h_zinnen_tekst")
-            else h_zinnen_db
-        )
-        effectieve_is_cmr = bool(sofos_is_cmr or (override.get("is_cmr", False) if override else False))
+        bib_sds = zoek_bibliotheek_match_voor_stof(bibliotheek, stof_data, stof, cas_clean)
 
-        # Pas eventuele vooraf ingevulde SDS-waarden toe vóór het aanmaken van de widgets.
+        # Pas eventuele vooraf ingevulde SDS-waarden uit Tab 1 / Tab 2 toe vóór widget-creatie.
         pending = st.session_state["sds_prefill_pending"].pop(stof, None)
+        handmatig_aangepast = st.session_state["sds_handmatig_aangepast"].get(stof, set())
+
         if pending:
             if pending.get("is_vast") is not None:
                 st.session_state[f"vast_{stof}"] = bool(pending["is_vast"])
@@ -89,13 +118,78 @@ def render_tab_invoer(gekozen_stoffen, df_stoffen):
                     st.session_state[f"vlampunt_{stof}"] = float(pending["vlampunt_c"])
                 else:
                     st.session_state.pop(f"vlampunt_{stof}", None)
-            voorgestelde_afval_prefill = bepaal_afvalcategorie(
-                stof,
-                effectieve_h_zinnen,
-                cas_clean,
-                vlampunt_c=pending.get("vlampunt_c"),
+            if pending.get("h_zinnen_afgeleid_uit_tekst") is not None:
+                st.session_state[f"sds_osha_flag_{stof}"] = bool(pending["h_zinnen_afgeleid_uit_tekst"])
+
+        # Automatisch invullen vanuit centrale SDS-bibliotheek (met kit-beveiliging & zonder concentratie-overschrijving)
+        bib_sleutel = bib_sds.get("sleutel") if bib_sds else None
+        bib_nieuw_toegepast = False
+        if bib_sds and st.session_state["sds_bib_toegepast"].get(stof) != bib_sleutel:
+            bestaande_override = st.session_state["sds_sessie_overrides"].get(stof)
+            basis_h = (
+                bestaande_override["h_zinnen_tekst"]
+                if bestaande_override and bestaande_override.get("h_zinnen_tekst")
+                else h_zinnen_db
             )
-            st.session_state[f"afval_{stof}"] = voorgestelde_afval_prefill
+            basis_cmr = bool(
+                sofos_is_cmr or (bestaande_override.get("is_cmr", False) if bestaande_override else False)
+            )
+            merge_vs_sofos = merge_sofos_met_sds(h_zinnen_db, sofos_is_cmr, bib_sds.get("h_zinnen_sds"))
+            nieuwe_override = merge_sofos_met_sds(basis_h, basis_cmr, bib_sds.get("h_zinnen_sds"))
+            nieuwe_override["alleen_in_sofos_h_zinnen"] = merge_vs_sofos["alleen_in_sofos_h_zinnen"]
+            nieuwe_override["cmr_alleen_in_sofos"] = merge_vs_sofos["cmr_alleen_in_sofos"]
+            nieuwe_override["heeft_sofos_behouden_melding"] = merge_vs_sofos["heeft_sofos_behouden_melding"]
+            st.session_state["sds_sessie_overrides"][stof] = nieuwe_override
+
+            if "vast" not in handmatig_aangepast and bib_sds.get("is_vast") is not None:
+                if not pending or pending.get("is_vast") is None:
+                    st.session_state[f"vast_{stof}"] = bool(bib_sds["is_vast"])
+            if "damp" not in handmatig_aangepast and bib_sds.get("dampspanning_hpa") is not None:
+                if not pending or pending.get("dampspanning_hpa") is None:
+                    st.session_state[f"damp_{stof}"] = float(max(0.0, bib_sds["dampspanning_hpa"]))
+            if "vlampunt" not in handmatig_aangepast and bib_sds.get("vlampunt_c") is not None:
+                if not pending or pending.get("vlampunt_c") is None:
+                    st.session_state[f"vlampunt_{stof}"] = float(bib_sds["vlampunt_c"])
+
+            if bib_sds.get("h_zinnen_afgeleid_uit_tekst"):
+                st.session_state[f"sds_osha_flag_{stof}"] = True
+
+            st.session_state["sds_bib_toegepast"][stof] = bib_sleutel
+            bib_nieuw_toegepast = True
+
+        override = st.session_state["sds_sessie_overrides"].get(stof)
+        effectieve_h_zinnen = (
+            override["h_zinnen_tekst"]
+            if override and override.get("h_zinnen_tekst")
+            else h_zinnen_db
+        )
+        effectieve_is_cmr = bool(sofos_is_cmr or (override.get("is_cmr", False) if override else False))
+
+        componenten_lijst = (
+            (stof_data.get("componenten_json") if hasattr(stof_data, "get") else None)
+            or (bib_sds.get("componenten_json") if bib_sds and bib_sds.get("type_product") == "mengsel" else None)
+            or []
+        )
+
+        # Voorgestelde afvalcategorie bij pending of verse bibliotheek-prefill zetten
+        if pending or bib_nieuw_toegepast:
+            vp_voor_afval = st.session_state.get(f"vlampunt_{stof}")
+            if componenten_lijst:
+                voorgestelde_afval_prefill, _ = bepaal_mengsel_afvalcategorie(
+                    stof,
+                    effectieve_h_zinnen,
+                    componenten_lijst,
+                    vlampunt_c=vp_voor_afval,
+                )
+            else:
+                voorgestelde_afval_prefill = bepaal_afvalcategorie(
+                    stof,
+                    effectieve_h_zinnen,
+                    cas_clean,
+                    vlampunt_c=vp_voor_afval,
+                )
+            if "afval" not in handmatig_aangepast or pending:
+                st.session_state[f"afval_{stof}"] = voorgestelde_afval_prefill
 
         st.markdown(f"### ⚙️ {display_naam}")
         if is_handmatig:
@@ -104,14 +198,52 @@ def render_tab_invoer(gekozen_stoffen, df_stoffen):
             st.error("⚠️ **Let op / Notice:** Deze stof is herkend als **CMR-stof / CMR Substance**!")
         st.info(f"**CAS:** {cas_nummer} | **H-zinnen / H-statements:** {effectieve_h_zinnen}")
 
+        osha_afgeleid = bool(
+            st.session_state.get(f"sds_osha_flag_{stof}")
+            or (stof_data.get("h_zinnen_afgeleid_uit_tekst") if hasattr(stof_data, "get") else False)
+            or (bib_sds.get("h_zinnen_afgeleid_uit_tekst") if bib_sds else False)
+        )
+        if osha_afgeleid:
+            st.caption("ℹ️ *H-zinnen afgeleid uit US OSHA/GHS-gevarenzinnen — controleer a.u.b.*")
+
         if override and override.get("heeft_sofos_behouden_melding"):
             behouden_txt = _format_behouden_sofos_tekst(override)
             st.info(f"ℹ️ **Aanwezig in SOFOS, niet op SDS — blijft behouden** ({behouden_txt})")
 
+        if bib_sds:
+            st.info(_format_bib_infobalk(bib_sds))
+            if bib_sds.get("pdf_pad") and supabase_client:
+                pdf_pad = str(bib_sds["pdf_pad"])
+                opgehaald_key = f"tab2_bib_pdf_bytes_{stof}"
+                if st.button("📄 SDS-PDF ophalen", key=f"tab2_bib_fetch_pdf_{stof}"):
+                    try:
+                        st.session_state[opgehaald_key] = download_msds_pdf_cached(supabase_client, pdf_pad)
+                        st.session_state[f"tab2_bib_pdf_pad_{stof}"] = pdf_pad
+                    except Exception as exc:
+                        st.error(f"Kon SDS-PDF niet downloaden: {exc}")
+
+                if st.session_state.get(f"tab2_bib_pdf_pad_{stof}") == pdf_pad and st.session_state.get(opgehaald_key):
+                    bestandsnaam = pdf_pad.split("/")[-1] or maak_pdf_pad(bib_sleutel or stof)
+                    st.download_button(
+                        "⬇️ Download opgeslagen SDS-PDF",
+                        data=st.session_state[opgehaald_key],
+                        file_name=bestandsnaam,
+                        mime="application/pdf",
+                        key=f"tab2_bib_dl_pdf_{stof}",
+                    )
+
         if st.session_state.pop(f"tab2_sds_applied_{stof}", False):
             st.success("SDS-waarden overgenomen in de huidige sessie (SOFOS-database blijft ongewijzigd).")
+        bib_saved_msg = st.session_state.pop(f"tab2_sds_bib_saved_{stof}", None)
+        if bib_saved_msg:
+            st.success(bib_saved_msg)
 
-        with st.expander("📄 Aanvullen vanuit SDS (PDF) / Enrich from SDS (PDF)"):
+        expander_titel = (
+            "📄 Aanvullen of vervangen via SDS (PDF)"
+            if bib_sds
+            else "📄 Aanvullen vanuit SDS (PDF) / Enrich from SDS (PDF)"
+        )
+        with st.expander(expander_titel):
             sds_upload = st.file_uploader(
                 "Upload leveranciers-SDS (PDF) voor deze stof",
                 type=["pdf"],
@@ -120,7 +252,9 @@ def render_tab_invoer(gekozen_stoffen, df_stoffen):
             if st.button("Analyseer SDS (PDF)", key=f"tab2_sds_analyse_{stof}", disabled=sds_upload is None):
                 with st.spinner("SDS-PDF analyseren met Gemini..."):
                     try:
-                        st.session_state[f"tab2_sds_result_{stof}"] = analyseer_sds_pdf(sds_upload.getvalue())
+                        pdf_raw = sds_upload.getvalue()
+                        st.session_state[f"tab2_sds_result_{stof}"] = analyseer_sds_pdf(pdf_raw)
+                        st.session_state[f"tab2_sds_pdf_bytes_{stof}"] = pdf_raw
                     except Exception as exc:
                         st.error(f"Kon SDS niet analyseren: {exc}")
 
@@ -184,6 +318,44 @@ def render_tab_invoer(gekozen_stoffen, df_stoffen):
                     behouden_txt = _format_behouden_sofos_tekst(merge_vs_sofos)
                     st.info(f"ℹ️ **Aanwezig in SOFOS, niet op SDS — blijft behouden** ({behouden_txt})")
 
+                syn_standaard_tab2 = format_synoniemen(
+                    (bib_sds or {}).get("synoniemen") or sds_res.voorgestelde_synoniemen
+                )
+                synoniemen_tab2 = st.text_input(
+                    "Synoniemen / labnamen (optioneel, komma-gescheiden)",
+                    value=syn_standaard_tab2,
+                    placeholder="bijv. EtOH, MeOH, SEVAG",
+                    key=f"tab2_sds_syn_{stof}",
+                )
+
+                cas_voor_opslag = schoon_cas_nummer(sds_res.cas_nummer or cas_clean)
+                is_kit_of_mengsel_rij = is_sofos_mengsel_of_kit(stof_data, stof)
+                is_opgeslagen_mengsel_rij = bool(
+                    (hasattr(stof_data, "get") and stof_data.get("is_mengsel"))
+                    or (bib_sds and bib_sds.get("type_product") == "mengsel")
+                )
+
+                if sds_res.type_product == "zuivere_stof":
+                    kan_opslaan_bib = bool(supabase_client) and is_geldig_cas(cas_voor_opslag) and (not is_kit_of_mengsel_rij)
+                    standaard_opslaan_bib = kan_opslaan_bib
+                else:
+                    kan_opslaan_bib = bool(supabase_client) and is_opgeslagen_mengsel_rij
+                    standaard_opslaan_bib = kan_opslaan_bib
+
+                opt_save_bib_tab2 = st.checkbox(
+                    "Gecontroleerde waarden + SDS-PDF opslaan in centrale SDS-bibliotheek",
+                    value=standaard_opslaan_bib,
+                    disabled=not kan_opslaan_bib,
+                    key=f"tab2_sds_save_bib_{stof}",
+                )
+                if not kan_opslaan_bib:
+                    if not supabase_client:
+                        st.caption("ℹ️ *Opslag in centrale SDS-bibliotheek niet beschikbaar zonder databaseverbinding.*")
+                    elif is_kit_of_mengsel_rij:
+                        st.caption("ℹ️ *SOFOS-kit/-mengsel — opslag onder een los CAS-nummer is uitgeschakeld.*")
+                    elif sds_res.type_product == "zuivere_stof" and not is_geldig_cas(cas_voor_opslag):
+                        st.caption("ℹ️ *Geen geldig CAS-nummer — opslag in centrale SDS-bibliotheek is uitgeschakeld.*")
+
                 if st.button("Waarden overnemen", type="primary", key=f"tab2_sds_apply_{stof}"):
                     basis_h = effectieve_h_zinnen if override else h_zinnen_db
                     basis_cmr = effectieve_is_cmr if override else sofos_is_cmr
@@ -198,7 +370,78 @@ def render_tab_invoer(gekozen_stoffen, df_stoffen):
                         "dampspanning_hpa": sds_res.dampspanning_hpa,
                         "concentratie_pct": preview_conc,
                         "vlampunt_c": sds_res.vlampunt_c,
+                        "h_zinnen_afgeleid_uit_tekst": bool(sds_res.h_zinnen_afgeleid_uit_tekst),
                     }
+                    aangepast_set = st.session_state["sds_handmatig_aangepast"].setdefault(stof, set())
+                    aangepast_set.discard("vast")
+                    aangepast_set.discard("damp")
+                    aangepast_set.discard("vlampunt")
+                    aangepast_set.discard("afval")
+
+                    if opt_save_bib_tab2:
+                        pdf_raw = st.session_state.get(f"tab2_sds_pdf_bytes_{stof}")
+                        try:
+                            if sds_res.type_product == "zuivere_stof":
+                                sleutel_opslag = maak_zuivere_stof_sleutel(cas_voor_opslag)
+                                sla_msds_op(
+                                    supabase_client,
+                                    sleutel_opslag,
+                                    {
+                                        "cas_nummer": cas_voor_opslag,
+                                        "productnaam": (sds_res.productnaam or stof).strip(),
+                                        "catalogusnummer": sds_res.catalogusnummer,
+                                        "type_product": "zuivere_stof",
+                                        "dampspanning_hpa": sds_res.dampspanning_hpa,
+                                        "is_vast": bool(sds_res.is_vast),
+                                        "vlampunt_c": sds_res.vlampunt_c,
+                                        "oel_mg_m3": sds_res.oel_mg_m3,
+                                        "h_zinnen_sds": sds_res.h_zinnen,
+                                        "is_cmr_sds": check_cmr_status(sds_res.h_zinnen, ""),
+                                        "h_zinnen_afgeleid_uit_tekst": bool(sds_res.h_zinnen_afgeleid_uit_tekst),
+                                        "componenten_json": [],
+                                        "leverancier": sds_res.leverancier,
+                                        "revisiedatum": sds_res.revisiedatum,
+                                        "synoniemen": synoniemen_tab2,
+                                    },
+                                    pdf_bytes=pdf_raw,
+                                )
+                            else:
+                                sleutel_opslag = (
+                                    str(bib_sds["sleutel"])
+                                    if bib_sds and bib_sds.get("sleutel")
+                                    else maak_mengsel_sleutel(
+                                        sds_res.productnaam, sds_res.leverancier, sds_res.catalogusnummer
+                                    )
+                                )
+                                sla_msds_op(
+                                    supabase_client,
+                                    sleutel_opslag,
+                                    {
+                                        "cas_nummer": None,
+                                        "productnaam": (sds_res.productnaam or stof).strip(),
+                                        "catalogusnummer": sds_res.catalogusnummer,
+                                        "type_product": "mengsel",
+                                        "dampspanning_hpa": sds_res.dampspanning_hpa,
+                                        "is_vast": bool(sds_res.is_vast),
+                                        "vlampunt_c": sds_res.vlampunt_c,
+                                        "oel_mg_m3": sds_res.oel_mg_m3,
+                                        "h_zinnen_sds": sds_res.h_zinnen,
+                                        "is_cmr_sds": check_cmr_status(sds_res.h_zinnen, ""),
+                                        "h_zinnen_afgeleid_uit_tekst": bool(sds_res.h_zinnen_afgeleid_uit_tekst),
+                                        "componenten_json": [c.model_dump() for c in sds_res.componenten],
+                                        "leverancier": sds_res.leverancier,
+                                        "revisiedatum": sds_res.revisiedatum,
+                                        "synoniemen": synoniemen_tab2,
+                                    },
+                                    pdf_bytes=pdf_raw,
+                                )
+                            st.session_state["sds_bib_toegepast"][stof] = sleutel_opslag
+                            st.session_state[f"tab2_sds_bib_saved_{stof}"] = (
+                                "Gegevens + SDS-PDF opgeslagen in centrale SDS-bibliotheek."
+                            )
+                        except Exception as exc:
+                            st.error(f"Kon SDS niet opslaan in bibliotheek: {exc}")
+
                     st.session_state[f"tab2_sds_applied_{stof}"] = True
                     st.rerun()
 
@@ -211,12 +454,16 @@ def render_tab_invoer(gekozen_stoffen, df_stoffen):
             is_vast = st.checkbox(
                 "Vaste stof (Firm granules) / Solid substance",
                 key=f"vast_{stof}",
+                on_change=_markeer_handmatig_aangepast,
+                args=(stof, "vast"),
             )
             st.caption("Vul de dampdruk in volgens SDS rubriek 9 of GESTIS. (Fill in vapor pressure from SDS section 9).")
             dampspanning = st.number_input(
                 "Dampdruk / Vapor pressure (hPa)",
                 min_value=0.0,
                 key=f"damp_{stof}",
+                on_change=_markeer_handmatig_aangepast,
+                args=(stof, "damp"),
             )
             concentratie = st.number_input(
                 "Concentratie / Concentration (%)",
@@ -224,6 +471,8 @@ def render_tab_invoer(gekozen_stoffen, df_stoffen):
                 max_value=100.0,
                 step=1.0,
                 key=f"conc_{stof}",
+                on_change=_markeer_handmatig_aangepast,
+                args=(stof, "conc"),
             )
             st.caption("Vul het percentage uit SDS rubriek 3 in (standaard 100% voor pure stof).")
             vlampunt_key = f"vlampunt_{stof}"
@@ -234,6 +483,8 @@ def render_tab_invoer(gekozen_stoffen, df_stoffen):
                     format="%.1f",
                     placeholder="Onbekend / N.v.t.",
                     key=vlampunt_key,
+                    on_change=_markeer_handmatig_aangepast,
+                    args=(stof, "vlampunt"),
                 )
             else:
                 vlampunt_c = st.number_input(
@@ -243,6 +494,8 @@ def render_tab_invoer(gekozen_stoffen, df_stoffen):
                     format="%.1f",
                     placeholder="Onbekend / N.v.t.",
                     key=vlampunt_key,
+                    on_change=_markeer_handmatig_aangepast,
+                    args=(stof, "vlampunt"),
                 )
         with c2:
             h = st.selectbox(
@@ -319,12 +572,22 @@ def render_tab_invoer(gekozen_stoffen, df_stoffen):
             key=f"pbm_{stof}",
         )
 
-        voorgestelde_afval = bepaal_afvalcategorie(
-            stof,
-            effectieve_h_zinnen,
-            cas_clean,
-            vlampunt_c=vlampunt_c,
-        )
+        if componenten_lijst:
+            voorgestelde_afval, afval_reden = bepaal_mengsel_afvalcategorie(
+                stof,
+                effectieve_h_zinnen,
+                componenten_lijst,
+                vlampunt_c=vlampunt_c,
+            )
+        else:
+            voorgestelde_afval = bepaal_afvalcategorie(
+                stof,
+                effectieve_h_zinnen,
+                cas_clean,
+                vlampunt_c=vlampunt_c,
+            )
+            afval_reden = ""
+
         if voorgestelde_afval not in AFVAL_CATEGORIEEN:
             voorgestelde_afval = CAT_7
         afval_key = f"afval_{stof}"
@@ -335,7 +598,11 @@ def render_tab_invoer(gekozen_stoffen, df_stoffen):
             "Afvalcategorie / Waste category",
             AFVAL_CATEGORIEEN,
             key=afval_key,
+            on_change=_markeer_handmatig_aangepast,
+            args=(stof, "afval"),
         )
+        if afval_reden:
+            st.caption(f"ℹ️ *Mengselregel: {afval_reden}*")
         if voorgestelde_afval == CAT_7 and is_anorganisch_fosfaatzout(cas_clean):
             st.caption("ℹ️ *Fosfaatoplossing: kies Cat 1 (pH ≤ 7) of Cat 2 (pH > 7) afhankelijk van de pH.*")
 
@@ -358,6 +625,7 @@ def render_tab_invoer(gekozen_stoffen, df_stoffen):
             'org': organisatorisch,
             'pbm': pbm,
             'afval': afvalstroom,
+            'afval_reden': afval_reden,
             'is_handmatig': is_handmatig,
         }
 

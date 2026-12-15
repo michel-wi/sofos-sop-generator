@@ -36,6 +36,9 @@ Analyseer het bijgevoegde SDS-PDF-document zorgvuldig (inclusief alle tabellen) 
 
 1. Rubriek / Section 1:
    - productnaam: de officiële productnaam of stofnaam.
+   - leverancier: naam van de fabrikant of leverancier (bijv. "Carl Roth" of "Fisher Scientific"), of null indien onbekend.
+   - catalogusnummer: catalogus- of artikelnummer (bijv. "A156" of "AC327110000"), of null indien onbekend.
+   - voorgestelde_synoniemen: voor mengsels/kits vul je hier de schone merkvrije naam én gebruikelijke Nederlandse/Engelse variant in (bijv. voor "ROTI®-Phenol/Chloroform/Isoamyl alcohol": ["Phenol/Chloroform/Isoamyl alcohol", "fenol/chloroform/isoamylalcohol"]). Gebruik GEEN losse generieke termen (zoals "buffer" of "oplossing") en GEEN afkortingen korter dan 3 tekens. Standaard een lege lijst [].
 2. Rubriek / Section 2 (Gevarenidentificatie / Hazards identification):
    - h_zinnen: lijst van alle CLP/GHS H-codes voor het gehele product (zoals "H225", "H301", "H350i", "H360FD", "H362"). Alleen H-codes, geen P-codes.
    - BELANGRIJK voor Amerikaanse US OSHA SDS'en (29 CFR 1910.1200): als expliciete Hxxx-codes ontbreken in Rubriek 2 maar er wel officiële GHS Hazard Statements in tekst staan, vertaal die dan naar de exacte standaard GHS/CLP H-codes en zet h_zinnen_afgeleid_uit_tekst op true (anders false). Split gecombineerde zinnen op naar alle afzonderlijke H-codes. Voorbeelden:
@@ -72,6 +75,8 @@ Analyseer het bijgevoegde SDS-PDF-document zorgvuldig (inclusief alle tabellen) 
      * bar -> vermenigvuldig met 1000
      * Geef null als geen betrouwbare dampdruk bij ~20-25 °C vermeld staat.
    - vlampunt_c: vlampunt in °C (reken °F om naar °C via (F - 32) * 5 / 9), of null als niet van toepassing / niet vermeld.
+6. Koptekst / Rubriek 16:
+   - revisiedatum: revisiedatum van het veiligheidsinformatieblad (bij voorkeur als YYYY-MM-DD, bijv. "2025-12-19"), of null indien niet vermeld.
 """.strip()
 
 
@@ -93,7 +98,59 @@ class SdsAnalyseResultaat(BaseModel):
     dampspanning_hpa: Optional[float] = None
     vlampunt_c: Optional[float] = None
     oel_mg_m3: Optional[float] = None
+    leverancier: Optional[str] = None
+    catalogusnummer: Optional[str] = None
+    revisiedatum: Optional[str] = None
+    voorgestelde_synoniemen: list[str] = Field(default_factory=list)
     componenten: list[SdsComponent] = Field(default_factory=list)
+
+
+_GENERIEKE_SYNONIEM_TERMEN = {
+    "buffer",
+    "oplossing",
+    "solution",
+    "mix",
+    "kit",
+    "reagent",
+    "reagens",
+    "mengsel",
+    "mixture",
+    "set",
+    "system",
+    "assay",
+    "diluent",
+}
+
+
+def _schoon_optionele_tekst(waarde: Optional[str]) -> Optional[str]:
+    if waarde is None:
+        return None
+    schoon = str(waarde).strip()
+    if not schoon or schoon.lower() in {"nan", "none", "null", "n/a", "n.v.t.", "-", "onbekend"}:
+        return None
+    return schoon
+
+
+def _schoon_voorgestelde_synoniemen(synoniemen) -> list[str]:
+    if not synoniemen:
+        return []
+    if isinstance(synoniemen, str):
+        kandidaten = [deel.strip() for deel in synoniemen.split(",")]
+    else:
+        kandidaten = [str(item).strip() for item in synoniemen if item is not None]
+
+    resultaat: list[str] = []
+    gezien: set[str] = set()
+    for term in kandidaten:
+        if len(term) < 3:
+            continue
+        term_lower = term.lower()
+        if term_lower in _GENERIEKE_SYNONIEM_TERMEN:
+            continue
+        if term_lower not in gezien:
+            gezien.add(term_lower)
+            resultaat.append(term)
+    return resultaat
 
 
 def _schoon_cas_optioneel(cas: Optional[str]) -> Optional[str]:
@@ -215,6 +272,10 @@ def _normaliseer_resultaat(res: SdsAnalyseResultaat) -> SdsAnalyseResultaat:
         dampspanning_hpa=damp_hpa,
         vlampunt_c=vlampunt,
         oel_mg_m3=oel,
+        leverancier=_schoon_optionele_tekst(res.leverancier),
+        catalogusnummer=_schoon_optionele_tekst(res.catalogusnummer),
+        revisiedatum=_schoon_optionele_tekst(res.revisiedatum),
+        voorgestelde_synoniemen=_schoon_voorgestelde_synoniemen(res.voorgestelde_synoniemen),
         componenten=genorm_componenten,
     )
 

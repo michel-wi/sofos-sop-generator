@@ -53,7 +53,7 @@ with tab1:
     )
 
 with tab2:
-    beoordelingen = render_tab_invoer(gekozen_stoffen, df_stoffen)
+    beoordelingen = render_tab_invoer(gekozen_stoffen, df_stoffen, supabase_client=supabase_client)
 
 with tab3:
     render_tab_sop(gekozen_stoffen, beoordelingen)
