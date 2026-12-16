@@ -6,7 +6,7 @@ from modules.ui.tab_invoer import (
     bepaal_standaard_substitutie,
     werk_substitutie_bij_na_sds,
 )
-from modules.ui.tab_sop import formatteer_stop_strategie
+from modules.ui.tab_sop import annoteer_werkprotocol, formatteer_stop_strategie
 
 
 class TestStandaardSubstitutie(unittest.TestCase):
@@ -58,6 +58,152 @@ class TestStopStrategieOpmaak(unittest.TestCase):
             "- **PBM / PPE:** *Labjas, bril, handschoenen / Lab coat, goggles, gloves.*",
         )
         self.assertNotIn(" | ", tekst)
+
+
+class TestAnnoteerWerkprotocol(unittest.TestCase):
+    def test_sevag_met_uitgesplitste_componenten_zonder_geneste_markering(self):
+        protocol = "Stap 19: Voeg 500 ul SEVAG toe. Spoel daarna met fenol."
+        gekozen = ["TRICHLOORMETHAAN", "fenol", "3-methylbutaan-1-ol"]
+        beoordelingen = {
+            "TRICHLOORMETHAAN": {"display_naam": "TRICHLOORMETHAAN", "cas": "67-66-3"},
+            "fenol": {"display_naam": "fenol", "cas": "108-95-2"},
+            "3-methylbutaan-1-ol": {"display_naam": "3-methylbutaan-1-ol", "cas": "123-51-3"},
+        }
+        sessie_syns = {
+            "mengsel:phenol-chloroform-isoamyl-alcohol|carl-roth": {
+                "modus": "uitgesplitst",
+                "productnaam": "ROTI®-Phenol/Chloroform/Isoamyl alcohol",
+                "synoniemen": [
+                    "ROTI®-Phenol/Chloroform/Isoamyl alcohol",
+                    "Phenol/Chloroform/Isoamyl alcohol",
+                    "SEVAG",
+                ],
+                "doel_stoffen": ["TRICHLOORMETHAAN", "fenol", "3-methylbutaan-1-ol"],
+            }
+        }
+
+        resultaat = annoteer_werkprotocol(
+            protocol,
+            gekozen,
+            beoordelingen,
+            protocol_sds_synoniemen=sessie_syns,
+        )
+        self.assertIn(
+            "**🧪 SEVAG (TRICHLOORMETHAAN, fenol, 3-methylbutaan-1-ol)**",
+            resultaat,
+        )
+        self.assertIn("Spoel daarna met **🧪 fenol**.", resultaat)
+        self.assertEqual(resultaat.count("🧪"), 2)
+
+    def test_sevag_als_geheel_opgenomen_mengsel_en_merkvrije_variant(self):
+        protocol = (
+            "Voeg SEVAG toe en daarna Phenol:Chloroform:Isoamyl alcohol of "
+            "ROTI®-Phenol/Chloroform/Isoamyl alcohol."
+        )
+        gekozen = ["ROTI®-Phenol/Chloroform/Isoamyl alcohol"]
+        beoordelingen = {
+            "ROTI®-Phenol/Chloroform/Isoamyl alcohol": {
+                "display_naam": "ROTI®-Phenol/Chloroform/Isoamyl alcohol",
+                "cas": "Onbekend",
+            }
+        }
+        sessie_syns = {
+            "mengsel:phenol-chloroform-isoamyl-alcohol|carl-roth": {
+                "modus": "geheel",
+                "productnaam": "ROTI®-Phenol/Chloroform/Isoamyl alcohol",
+                "synoniemen": [
+                    "ROTI®-Phenol/Chloroform/Isoamyl alcohol",
+                    "Phenol/Chloroform/Isoamyl alcohol",
+                    "SEVAG",
+                ],
+                "doel_stoffen": ["ROTI®-Phenol/Chloroform/Isoamyl alcohol"],
+            }
+        }
+
+        resultaat = annoteer_werkprotocol(
+            protocol,
+            gekozen,
+            beoordelingen,
+            protocol_sds_synoniemen=sessie_syns,
+        )
+        self.assertIn("**🧪 SEVAG (ROTI®-Phenol/Chloroform/Isoamyl alcohol)**", resultaat)
+        self.assertIn(
+            "**🧪 Phenol:Chloroform:Isoamyl alcohol (ROTI®-Phenol/Chloroform/Isoamyl alcohol)**",
+            resultaat,
+        )
+        self.assertIn("of **🧪 ROTI®-Phenol/Chloroform/Isoamyl alcohol**.", resultaat)
+        self.assertNotIn("((", resultaat)
+
+    def test_etoh_via_zuivere_stof_sds_bibliotheek_fallback(self):
+        protocol = "Was de pellet met 70% EtOH en daarna met Et."
+        gekozen = ["ethanol"]
+        beoordelingen = {
+            "ethanol": {"display_naam": "ethanol", "cas": "64-17-5"},
+        }
+        bibliotheek = {
+            "zuivere_stoffen": {
+                "64-17-5": {
+                    "cas_nummer": "64-17-5",
+                    "productnaam": "Ethanol",
+                    "synoniemen": "EtOH, Et",
+                }
+            },
+            "mengsels": {},
+        }
+
+        resultaat = annoteer_werkprotocol(
+            protocol,
+            gekozen,
+            beoordelingen,
+            msds_bibliotheek=bibliotheek,
+        )
+        self.assertEqual(resultaat, "Was de pellet met 70% **🧪 EtOH (ethanol)** en daarna met Et.")
+
+    def test_exacte_namen_en_handmatige_synoniemen_ongewijzigd(self):
+        protocol = "Gebruik ISOPROPANOL, ethanol en micheltest_3 in de zuurkast."
+        gekozen = ["ISOPROPANOL", "ethanol", "micheltest_3"]
+        beoordelingen = {
+            "ISOPROPANOL": {"display_naam": "ISOPROPANOL", "cas": "67-63-0"},
+            "ethanol": {"display_naam": "ethanol", "cas": "64-17-5"},
+            "micheltest_3": {"display_naam": "micheltest_3 (originele naam)", "cas": "108-95-2"},
+        }
+
+        resultaat = annoteer_werkprotocol(protocol, gekozen, beoordelingen)
+        self.assertEqual(
+            resultaat,
+            "Gebruik **🧪 ISOPROPANOL**, **🧪 ethanol** en **🧪 micheltest_3 (originele naam)** in de zuurkast.",
+        )
+
+    def test_uitgesplitst_mengsel_toont_alleen_actieve_componenten_en_bib_fallback(self):
+        protocol = "Stap 19: Extraheer met SEVAG."
+        gekozen = ["TRICHLOORMETHAAN", "fenol"]
+        beoordelingen = {
+            "TRICHLOORMETHAAN": {"display_naam": "TRICHLOORMETHAAN", "cas": "67-66-3"},
+            "fenol": {"display_naam": "fenol", "cas": "108-95-2"},
+        }
+        bibliotheek = {
+            "zuivere_stoffen": {},
+            "mengsels": {
+                "mengsel:phenol-chloroform-isoamyl-alcohol|carl-roth": {
+                    "sleutel": "mengsel:phenol-chloroform-isoamyl-alcohol|carl-roth",
+                    "productnaam": "ROTI®-Phenol/Chloroform/Isoamyl alcohol",
+                    "synoniemen": "SEVAG",
+                    "componenten_json": [
+                        {"naam": "Chloroform", "cas_nummer": "67-66-3"},
+                        {"naam": "Phenol", "cas_nummer": "108-95-2"},
+                        {"naam": "Isoamyl alcohol", "cas_nummer": "123-51-3"},
+                    ],
+                }
+            },
+        }
+
+        resultaat = annoteer_werkprotocol(
+            protocol,
+            gekozen,
+            beoordelingen,
+            msds_bibliotheek=bibliotheek,
+        )
+        self.assertEqual(resultaat, "Stap 19: Extraheer met **🧪 SEVAG (TRICHLOORMETHAAN, fenol)**.")
 
 
 if __name__ == "__main__":

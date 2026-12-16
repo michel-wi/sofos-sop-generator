@@ -25,6 +25,7 @@ if 'handmatige_stoffen_data' not in st.session_state:
 st.session_state.setdefault('sds_prefill_pending', {})
 st.session_state.setdefault('sds_sessie_overrides', {})
 st.session_state.setdefault('pending_selectie_stoffen', [])
+st.session_state.setdefault('protocol_sds_synoniemen', {})
 
 if not check_password():
     st.stop()
@@ -56,4 +57,4 @@ with tab2:
     beoordelingen = render_tab_invoer(gekozen_stoffen, df_stoffen, supabase_client=supabase_client)
 
 with tab3:
-    render_tab_sop(gekozen_stoffen, beoordelingen)
+    render_tab_sop(gekozen_stoffen, beoordelingen, supabase_client=supabase_client)

@@ -2,6 +2,7 @@ from datetime import datetime
 import re
 import streamlit as st
 
+from modules.afval import schoon_cas_nummer
 from modules.berekeningen import (
     bepaal_risico_kleur,
     bereken_blootstellingsscore,
@@ -9,6 +10,206 @@ from modules.berekeningen import (
     formatteer_blootstellingsscore,
     heeft_ontbrekende_dampdruk_waarschuwing,
 )
+from modules.msds_bibliotheek import (
+    bouw_mengsel_regex,
+    is_geldig_cas,
+    laad_msds_bibliotheek,
+    normaliseer_mengsel_zoekterm,
+    parse_synoniemen,
+    strip_merk_prefix,
+)
+
+
+def _bouw_term_patroon(term: str, flexibel_mengsel: bool = False) -> re.Pattern | None:
+    schoon = str(term or "").strip()
+    if not schoon:
+        return None
+    if flexibel_mengsel:
+        patroon = bouw_mengsel_regex(schoon)
+        if patroon is not None:
+            return patroon
+    return re.compile(r"(?<!\w)" + re.escape(schoon) + r"(?!\w)", re.IGNORECASE)
+
+
+def _verzamel_annotatie_regels(
+    gekozen_stoffen: list[str],
+    beoordelingen: dict,
+    protocol_sds_synoniemen: dict | None = None,
+    msds_bibliotheek: dict | None = None,
+) -> list[dict]:
+    gekozen_lijst = list(gekozen_stoffen or [])
+    gekozen_set = set(gekozen_lijst)
+    gekozen_lower = {s.strip().lower(): s for s in gekozen_lijst if str(s or "").strip()}
+    gekozen_norm = {
+        normaliseer_mengsel_zoekterm(s): s
+        for s in gekozen_lijst
+        if normaliseer_mengsel_zoekterm(s)
+    }
+
+    regels: list[dict] = []
+    gezien_termen: set[str] = set()
+
+    def _voeg_regel_toe(term: str, kind: str, label: str, flexibel_mengsel: bool = False):
+        schoon = str(term or "").strip()
+        if not schoon:
+            return
+        if kind == "synoniem" and len(schoon) < 3:
+            return
+        dedup_sleutel = (
+            normaliseer_mengsel_zoekterm(schoon) if flexibel_mengsel else schoon.lower()
+        ) or schoon.lower()
+        if dedup_sleutel in gezien_termen:
+            return
+        regex = _bouw_term_patroon(schoon, flexibel_mengsel=flexibel_mengsel)
+        if regex is None:
+            return
+        gezien_termen.add(dedup_sleutel)
+        regels.append(
+            {
+                "term": schoon,
+                "kind": kind,
+                "label": label,
+                "regex": regex,
+                "prioriteit": 0 if kind == "exact" else 1,
+            }
+        )
+
+    # 1) Exact gekozen stofnamen & handmatige synoniemen (ongewijzigde weergave)
+    for stof in gekozen_lijst:
+        b = (beoordelingen or {}).get(stof) or {}
+        display_naam = str(b.get("display_naam") or stof).strip()
+        heeft_scheiders = any(ch in stof for ch in ("/", ":", "-", "–", "—"))
+        _voeg_regel_toe(stof, "exact", display_naam, flexibel_mengsel=heeft_scheiders)
+
+    # 2) Sessie-koppelingen vanuit Tab 1 SDS-controlescherm (geheel mengsel, uitgesplitst mengsel, zuivere stof)
+    for entry in (protocol_sds_synoniemen or {}).values():
+        if not isinstance(entry, dict):
+            continue
+        doel_stoffen = [s for s in (entry.get("doel_stoffen") or []) if s in gekozen_set]
+        if not doel_stoffen:
+            continue
+        modus = entry.get("modus", "geheel")
+        if modus == "uitgesplitst":
+            doel_label = ", ".join(doel_stoffen)
+            flexibel = True
+        elif modus == "geheel":
+            doel_label = doel_stoffen[0]
+            flexibel = True
+        else:
+            doel_label = doel_stoffen[0]
+            flexibel = False
+
+        for syn in entry.get("synoniemen") or []:
+            _voeg_regel_toe(syn, "synoniem", doel_label, flexibel_mengsel=flexibel)
+
+    # 3) Fallback vanuit centrale SDS-bibliotheek (msds_gegevens)
+    if isinstance(msds_bibliotheek, dict):
+        # 3a) CAS-index van actieve stoffen in gekozen_stoffen
+        cas_naar_stoffen: dict[str, list[str]] = {}
+        for stof in gekozen_lijst:
+            b = (beoordelingen or {}).get(stof) or {}
+            cas_clean = schoon_cas_nummer(b.get("cas"))
+            if is_geldig_cas(cas_clean):
+                cas_naar_stoffen.setdefault(cas_clean, []).append(stof)
+
+        # 3b) Mengsels in msds_bibliotheek (geheel gekozen of via uitgesplitste componenten)
+        for rij in (msds_bibliotheek.get("mengsels") or {}).values():
+            if not isinstance(rij, dict):
+                continue
+            productnaam = str(rij.get("productnaam") or "").strip()
+            merkvrij = strip_merk_prefix(productnaam)
+            kandidaat_termen = []
+            if productnaam:
+                kandidaat_termen.append(productnaam)
+            if merkvrij and merkvrij.lower() != productnaam.lower():
+                kandidaat_termen.append(merkvrij)
+            kandidaat_termen.extend(parse_synoniemen(rij.get("synoniemen")))
+
+            gekozen_mengsel = (
+                gekozen_lower.get(productnaam.lower())
+                or gekozen_norm.get(normaliseer_mengsel_zoekterm(productnaam))
+                or (gekozen_norm.get(normaliseer_mengsel_zoekterm(merkvrij)) if merkvrij else None)
+            )
+            if gekozen_mengsel:
+                for term in kandidaat_termen:
+                    _voeg_regel_toe(term, "synoniem", gekozen_mengsel, flexibel_mengsel=True)
+                continue
+
+            # Fallback voor uitgesplitst mengsel op basis van component-CAS-matches in gekozen_stoffen
+            componenten = rij.get("componenten_json") or []
+            comp_cas_lijst = [
+                schoon_cas_nummer(c.get("cas_nummer"))
+                for c in componenten
+                if isinstance(c, dict) and is_geldig_cas(c.get("cas_nummer"))
+            ]
+            if comp_cas_lijst:
+                actieve_comp_stoffen: list[str] = []
+                for c_cas in comp_cas_lijst:
+                    for s in cas_naar_stoffen.get(c_cas, []):
+                        if s not in actieve_comp_stoffen:
+                            actieve_comp_stoffen.append(s)
+                min_matches = 1 if len(comp_cas_lijst) == 1 else 2
+                if len(actieve_comp_stoffen) >= min_matches:
+                    doel_label = ", ".join(actieve_comp_stoffen)
+                    for term in kandidaat_termen:
+                        _voeg_regel_toe(term, "synoniem", doel_label, flexibel_mengsel=True)
+
+        # 3c) Zuivere stoffen in msds_bibliotheek via CAS-match
+        zuivere_stoffen = msds_bibliotheek.get("zuivere_stoffen") or {}
+        for cas_clean, stof_namen in cas_naar_stoffen.items():
+            rij = zuivere_stoffen.get(cas_clean)
+            if not isinstance(rij, dict):
+                continue
+            doel_stof = stof_namen[0]
+            for syn in parse_synoniemen(rij.get("synoniemen")):
+                _voeg_regel_toe(syn, "synoniem", doel_stof, flexibel_mengsel=False)
+
+    regels.sort(key=lambda r: (-len(r["term"]), r["prioriteit"]))
+    return regels
+
+
+def annoteer_werkprotocol(
+    protocol_tekst: str,
+    gekozen_stoffen: list[str],
+    beoordelingen: dict,
+    protocol_sds_synoniemen: dict | None = None,
+    msds_bibliotheek: dict | None = None,
+) -> str:
+    """
+    Markeert alle gekozen stoffen, handmatige synoniemen én SDS-synoniemen in één
+    gecombineerde regex-pass (langste term eerst), zodat geneste/dubbele markeringen
+    binnen haakjes uitgesloten zijn.
+    """
+    if not protocol_tekst:
+        return ""
+
+    regels = _verzamel_annotatie_regels(
+        gekozen_stoffen,
+        beoordelingen,
+        protocol_sds_synoniemen=protocol_sds_synoniemen,
+        msds_bibliotheek=msds_bibliotheek,
+    )
+    if not regels:
+        return protocol_tekst
+
+    gecombineerd = re.compile(
+        "|".join(f"(?:{r['regex'].pattern})" for r in regels),
+        re.IGNORECASE,
+    )
+
+    def _vervang(match: re.Match) -> str:
+        gevonden = match.group(0)
+        for regel in regels:
+            if regel["regex"].fullmatch(gevonden):
+                if regel["kind"] == "exact":
+                    return f"**🧪 {regel['label']}**"
+                doel_label = regel["label"]
+                if gevonden.strip().lower() == doel_label.strip().lower():
+                    return f"**🧪 {gevonden}**"
+                return f"**🧪 {gevonden} ({doel_label})**"
+        return gevonden
+
+    return gecombineerd.sub(_vervang, protocol_tekst)
 
 
 def formatteer_stop_strategie(sub: str, tech: str, org: str, pbm: str) -> str:
@@ -23,17 +224,22 @@ def formatteer_stop_strategie(sub: str, tech: str, org: str, pbm: str) -> str:
     )
 
 
-def render_tab_sop(gekozen_stoffen, beoordelingen):
+def render_tab_sop(gekozen_stoffen, beoordelingen, supabase_client=None, msds_bibliotheek=None):
+    if msds_bibliotheek is None and supabase_client is not None:
+        msds_bibliotheek = laad_msds_bibliotheek(supabase_client)
+
     st.markdown("## Standard Operating Procedure (SOP)")
     st.markdown(f"**Document-ID:** SOP-{datetime.now().strftime('%Y-%m-%d')}")
     st.markdown("---")
     st.markdown("### 1. Werkprotocol / Work Protocol")
     if 'protocol_tekst' in st.session_state and st.session_state['protocol_tekst']:
-        protocol_geannoteerd = st.session_state['protocol_tekst'].replace('\n', '\n\n')
-        for stof in gekozen_stoffen:
-            display_naam = beoordelingen[stof]['display_naam']
-            patroon = re.compile(re.escape(stof), re.IGNORECASE)
-            protocol_geannoteerd = patroon.sub(f"**🧪 {display_naam}**", protocol_geannoteerd)
+        protocol_geannoteerd = annoteer_werkprotocol(
+            st.session_state['protocol_tekst'].replace('\n', '\n\n'),
+            gekozen_stoffen,
+            beoordelingen,
+            protocol_sds_synoniemen=st.session_state.get('protocol_sds_synoniemen'),
+            msds_bibliotheek=msds_bibliotheek,
+        )
         st.markdown(protocol_geannoteerd)
     else:
         st.markdown("*Geen protocol geüpload. / No protocol uploaded.*")

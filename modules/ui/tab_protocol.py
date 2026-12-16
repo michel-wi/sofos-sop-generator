@@ -44,6 +44,49 @@ def _verwijder_uit_pending_selectie(stofnaam: str):
         pending.remove(stofnaam)
 
 
+def _verzamel_sds_synoniemen(productnaam: str, synoniemen_tekst: str, bib_rij: dict | None = None, incl_productnaam: bool = True) -> list[str]:
+    kandidaten: list[str] = []
+    product_clean = str(productnaam or "").strip()
+    if incl_productnaam and product_clean:
+        kandidaten.append(product_clean)
+        merkvrij = strip_merk_prefix(product_clean)
+        if merkvrij and merkvrij.lower() != product_clean.lower():
+            kandidaten.append(merkvrij)
+    kandidaten.extend(parse_synoniemen(synoniemen_tekst))
+    if bib_rij:
+        kandidaten.extend(parse_synoniemen(bib_rij.get("synoniemen")))
+
+    resultaat: list[str] = []
+    gezien: set[str] = set()
+    for term in kandidaten:
+        schoon = str(term or "").strip()
+        if len(schoon) < 3:
+            continue
+        sleutel = schoon.lower()
+        if sleutel not in gezien:
+            gezien.add(sleutel)
+            resultaat.append(schoon)
+    return resultaat
+
+
+def _registreer_protocol_sds_synoniemen(
+    sleutel: str,
+    modus: str,
+    productnaam: str,
+    synoniemen: list[str],
+    doel_stoffen: list[str],
+):
+    if not sleutel or not synoniemen or not doel_stoffen:
+        return
+    mapping = st.session_state.setdefault("protocol_sds_synoniemen", {})
+    mapping[sleutel] = {
+        "modus": modus,
+        "productnaam": str(productnaam or "").strip(),
+        "synoniemen": list(synoniemen),
+        "doel_stoffen": list(doel_stoffen),
+    }
+
+
 def _format_kandidaat_label(kandidaat: dict) -> str:
     naam = kandidaat["sorteernaam"]
     if kandidaat.get("is_mengsel"):
@@ -381,6 +424,16 @@ def _render_sds_controlescherm(
             ):
                 doel_naam = db_match["sorteernaam"]
                 _voeg_toe_aan_pending_selectie(doel_naam)
+                zuiver_syns = _verzamel_sds_synoniemen(
+                    resultaat.productnaam, synoniemen_tekst, bib_rij, incl_productnaam=False
+                )
+                _registreer_protocol_sds_synoniemen(
+                    f"zuiver:{doel_naam.lower()}",
+                    "zuiver",
+                    doel_naam,
+                    zuiver_syns,
+                    [doel_naam],
+                )
                 st.session_state["sds_sessie_overrides"][doel_naam] = merge_info
                 st.session_state["sds_prefill_pending"][doel_naam] = {
                     "is_vast": bool(resultaat.is_vast),
@@ -470,6 +523,16 @@ def _render_sds_controlescherm(
                             supabase_client, naam_clean, edit_cas.strip(), h_norm, cmr_str, ""
                         )
                         _voeg_toe_aan_pending_selectie(naam_clean)
+                        zuiver_syns = _verzamel_sds_synoniemen(
+                            naam_clean, synoniemen_tekst, bib_rij, incl_productnaam=False
+                        )
+                        _registreer_protocol_sds_synoniemen(
+                            f"zuiver:{naam_clean.lower()}",
+                            "zuiver",
+                            naam_clean,
+                            zuiver_syns,
+                            [naam_clean],
+                        )
                         st.session_state["sds_prefill_pending"][naam_clean] = {
                             "is_vast": bool(resultaat.is_vast),
                             "dampspanning_hpa": resultaat.dampspanning_hpa,
@@ -525,6 +588,16 @@ def _render_sds_controlescherm(
                             "h_zinnen_afgeleid_uit_tekst": bool(resultaat.h_zinnen_afgeleid_uit_tekst),
                         }
                         _voeg_toe_aan_pending_selectie(naam_clean)
+                        zuiver_syns = _verzamel_sds_synoniemen(
+                            naam_clean, synoniemen_tekst, bib_rij, incl_productnaam=False
+                        )
+                        _registreer_protocol_sds_synoniemen(
+                            f"zuiver:{naam_clean.lower()}",
+                            "zuiver",
+                            naam_clean,
+                            zuiver_syns,
+                            [naam_clean],
+                        )
                         st.session_state["sds_prefill_pending"][naam_clean] = {
                             "is_vast": bool(resultaat.is_vast),
                             "dampspanning_hpa": resultaat.dampspanning_hpa,
@@ -796,6 +869,13 @@ def _render_sds_controlescherm(
                 mengsel_naam = resultaat.productnaam.strip()
                 if mengsel_naam and mengsel_naam not in toegevoegd:
                     _verwijder_uit_pending_selectie(mengsel_naam)
+                _registreer_protocol_sds_synoniemen(
+                    eigen_sleutel_mix,
+                    "uitgesplitst",
+                    mengsel_naam,
+                    _verzamel_sds_synoniemen(mengsel_naam, synoniemen_tekst, bib_rij, incl_productnaam=True),
+                    toegevoegd,
+                )
                 st.session_state["tab1_sds_feedback"] = (
                     f"Mengsel uitgesplitst en {len(toegevoegd)} component(en) toegevoegd: {', '.join(toegevoegd)}.{bib_msg}"
                 )
@@ -852,6 +932,13 @@ def _render_sds_controlescherm(
                     else f" (Opslag in centrale SDS-bibliotheek mislukt: {err_bib})"
                 )
             _voeg_toe_aan_pending_selectie(mengsel_naam)
+            _registreer_protocol_sds_synoniemen(
+                eigen_sleutel_mix,
+                "geheel",
+                mengsel_naam,
+                _verzamel_sds_synoniemen(mengsel_naam, synoniemen_tekst, bib_rij, incl_productnaam=True),
+                [mengsel_naam],
+            )
             st.session_state["sds_prefill_pending"][mengsel_naam] = {
                 "is_vast": bool(resultaat.is_vast),
                 "dampspanning_hpa": resultaat.dampspanning_hpa,
@@ -870,6 +957,7 @@ def render_tab_protocol(df_stoffen, supabase_client, weergave_dict, db_stoffen_l
     st.session_state.setdefault("sds_prefill_pending", {})
     st.session_state.setdefault("sds_sessie_overrides", {})
     st.session_state.setdefault("pending_selectie_stoffen", [])
+    st.session_state.setdefault("protocol_sds_synoniemen", {})
 
     bibliotheek = laad_msds_bibliotheek(supabase_client)
 
