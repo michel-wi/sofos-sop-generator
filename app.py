@@ -6,11 +6,13 @@ from modules.database import (
     init_connection,
     laad_chemicalien,
 )
+from modules.ui.inactiviteit import injecteer_inactiviteit_timer
 from modules.ui.tab_invoer import render_tab_invoer
 from modules.ui.tab_protocol import render_tab_protocol
 from modules.ui.tab_sop import render_tab_sop
 
 st.set_page_config(page_title="WI SOP Generator", layout="wide")
+injecteer_inactiviteit_timer()
 
 st.markdown("""
     <style>

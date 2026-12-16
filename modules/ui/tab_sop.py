@@ -320,5 +320,8 @@ def render_tab_sop(gekozen_stoffen, beoordelingen, supabase_client=None, msds_bi
     st.markdown(spill_bilingual)
     st.divider()
     st.caption(
-        "Druk op Ctrl+P of Cmd+P in je browser om dit complete SOP document als PDF op te slaan. / Press Ctrl+P or Cmd+P in your browser to save this complete SOP document as a PDF."
+        "Druk op Ctrl+P of Cmd+P in je browser om dit complete SOP document als PDF op te slaan. "
+        "Sluit dit tabblad zodra de PDF is opgeslagen. / "
+        "Press Ctrl+P or Cmd+P in your browser to save this complete SOP document as a PDF. "
+        "Close this tab once the PDF is saved."
     )
