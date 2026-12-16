@@ -4,6 +4,7 @@ from typing import Optional
 import pandas as pd
 import PyPDF2
 
+from modules.database import schoon_stofnaam
 from modules.msds_bibliotheek import (
     bouw_mengsel_regex,
     is_geldig_cas,
@@ -13,6 +14,178 @@ from modules.msds_bibliotheek import (
     strip_merk_prefix,
 )
 from modules.msds_reader import koppel_component_aan_database
+
+_ENGELSE_BASISNAAM_STOPWOORDEN: frozenset[str] = frozenset(
+    {
+        "acid",
+        "acids",
+        "water",
+        "salt",
+        "salts",
+        "oxide",
+        "solution",
+        "solutions",
+        "buffer",
+        "buffers",
+        "mixture",
+        "mixtures",
+        "solid",
+        "liquid",
+        "powder",
+        "reagent",
+        "reagents",
+        "aqueous",
+        "anhydrous",
+        "concentrated",
+        "dilute",
+        "pure",
+        "standard",
+        "compound",
+        "compounds",
+        "alcohol",
+        "ether",
+        "ester",
+        "amine",
+        "amide",
+        "chloride",
+        "sulfate",
+        "sulphate",
+        "nitrate",
+        "phosphate",
+        "carbonate",
+        "hydroxide",
+        "sodium",
+        "potassium",
+        "calcium",
+        "magnesium",
+        "silver",
+        "copper",
+        "nickel",
+        "cobalt",
+        "mercury",
+        "lead",
+        "zinc",
+        "iron",
+        "gold",
+        "amber",
+        "white",
+        "black",
+        "green",
+        "yellow",
+        "orange",
+        "brown",
+        "violet",
+        "clear",
+        "heavy",
+        "light",
+        "grade",
+        "class",
+        "group",
+        "alpha",
+        "beta",
+        "gamma",
+        "delta",
+        "trans",
+        "ortho",
+        "meta",
+        "para",
+        "other",
+        "total",
+        "sample",
+        "samples",
+        "table",
+        "value",
+        "level",
+        "range",
+        "ratio",
+        "phase",
+        "media",
+        "medium",
+        "serum",
+        "plasma",
+        "tissue",
+        "cells",
+        "protein",
+        "enzyme",
+        "metal",
+        "glass",
+        "paper",
+        "plastic",
+        "filter",
+        "column",
+        "plate",
+        "flask",
+        "beaker",
+        "pipette",
+        "volume",
+        "weight",
+        "method",
+        "protocol",
+        "assay",
+        "chemical",
+        "chemicals",
+        "substance",
+        "substances",
+        "material",
+        "materials",
+    }
+)
+
+
+def _heeft_gebalanceerde_haakjes(tekst: str) -> bool:
+    return (
+        tekst.count("(") == tekst.count(")")
+        and tekst.count("[") == tekst.count("]")
+        and tekst.count("{") == tekst.count("}")
+    )
+
+
+def extraheer_engelse_zoektermen(naam_en) -> list[str]:
+    """
+    Geeft de geldige Engelse zoektermen terug voor een `SORTEERNAAM EN`-waarde:
+    1) De opgeschoonde volledige naam (indien > 2 tekens).
+    2) Eventuele veilige basisnaam vóór `,`, ` with ` of een los achtervoegsel ` glacial`
+       (alleen indien >= 5 tekens, gebalanceerde haakjes en niet in de stopwoordenlijst).
+    """
+    schoon = schoon_stofnaam(naam_en)
+    if len(schoon) <= 2:
+        return []
+
+    termen: list[str] = [schoon]
+    gezien_lower: set[str] = {schoon.lower()}
+
+    kandidaten: list[str] = []
+
+    # Basisnaam vóór komma gevolgd door witruimte of aan het einde (vermijdt locanten zoals '1,2-dichloor...')
+    if re.search(r",\s+|,$", schoon):
+        kandidaten.append(re.split(r",\s+|,$", schoon, maxsplit=1)[0].strip())
+
+    # Basisnaam vóór ' with ' (case-insensitive)
+    if re.search(r"\s+with\s+", schoon, flags=re.IGNORECASE):
+        kandidaten.append(re.split(r"\s+with\s+", schoon, maxsplit=1, flags=re.IGNORECASE)[0].strip())
+
+    # Los achtervoegsel ' glacial' aan het einde (ook na eventuele komma-strip)
+    uitbreiding: list[str] = []
+    for cand in [schoon] + kandidaten:
+        zonder_glacial = re.sub(r"\s+glacial$", "", cand, flags=re.IGNORECASE).strip()
+        if zonder_glacial and zonder_glacial.lower() != cand.lower():
+            uitbreiding.append(zonder_glacial)
+    kandidaten.extend(uitbreiding)
+
+    for basis in kandidaten:
+        basis_clean = basis.strip(" ,;:-–—")
+        basis_lower = basis_clean.lower()
+        if (
+            len(basis_clean) >= 5
+            and basis_lower not in gezien_lower
+            and basis_lower not in _ENGELSE_BASISNAAM_STOPWOORDEN
+            and _heeft_gebalanceerde_haakjes(basis_clean)
+            and any(ch.isalpha() for ch in basis_clean)
+        ):
+            gezien_lower.add(basis_lower)
+            termen.append(basis_clean)
+
+    return termen
 
 
 def extract_text_from_pdf(uploaded_file):
@@ -135,23 +308,53 @@ def vind_stoffen_in_tekst(
                         }
                     )
 
-    # 2) Losse stofnamen in de (na mengsel-maskering) overgebleven tekst
+    # 2) Losse stofnamen (NL + EN + slimme EN-basisnamen) in de overgebleven tekst
     gevonden_stoffen: list[str] = []
     werktekst_lower = werktekst.lower()
 
-    alle_stofnamen: list[str] = []
-    if df_chemicalien is not None and not df_chemicalien.empty and "SORTEERNAAM NL" in df_chemicalien.columns:
-        alle_stofnamen.extend(df_chemicalien["SORTEERNAAM NL"].dropna().unique().tolist())
-    alle_stofnamen.extend(list(extra_handmatige_dict.keys()))
+    # Bouw koppeling van elke zoekterm -> interne sleutel (SORTEERNAAM NL)
+    zoek_koppelingen: list[tuple[str, str]] = []
+    geziene_koppelingen: set[tuple[str, str]] = set()
 
-    for stof in alle_stofnamen:
-        stof_str = str(stof).strip()
-        if len(stof_str) > 2:
-            pattern = r"(?<!\w)" + re.escape(stof_str.lower()) + r"(?!\w)"
-            if re.search(pattern, werktekst_lower):
-                gevonden_stoffen.append(stof_str)
-            elif stof_str.lower() == "aceton" and re.search(r"(?<!\w)acetone(?!\w)", werktekst_lower):
-                gevonden_stoffen.append(stof_str)
+    def _voeg_zoekterm_toe(zoekterm: str, doel_nl: str) -> None:
+        term_lower = zoekterm.lower()
+        sleutel = (term_lower, doel_nl)
+        if sleutel not in geziene_koppelingen:
+            geziene_koppelingen.add(sleutel)
+            zoek_koppelingen.append((term_lower, doel_nl))
+
+    if df_chemicalien is not None and not df_chemicalien.empty and "SORTEERNAAM NL" in df_chemicalien.columns:
+        heeft_en_col = "SORTEERNAAM EN" in df_chemicalien.columns
+        for _, row in df_chemicalien.iterrows():
+            nl_naam = schoon_stofnaam(row.get("SORTEERNAAM NL", ""))
+            if not nl_naam:
+                continue
+            if len(nl_naam) > 2:
+                _voeg_zoekterm_toe(nl_naam, nl_naam)
+                if nl_naam.lower() == "aceton":
+                    _voeg_zoekterm_toe("acetone", nl_naam)
+            if heeft_en_col:
+                for en_term in extraheer_engelse_zoektermen(row.get("SORTEERNAAM EN", "")):
+                    _voeg_zoekterm_toe(en_term, nl_naam)
+
+    for naam, data in (extra_handmatige_dict or {}).items():
+        nl_naam = schoon_stofnaam(naam)
+        if not nl_naam:
+            continue
+        if len(nl_naam) > 2:
+            _voeg_zoekterm_toe(nl_naam, nl_naam)
+            if nl_naam.lower() == "aceton":
+                _voeg_zoekterm_toe("acetone", nl_naam)
+        if isinstance(data, dict):
+            for en_term in extraheer_engelse_zoektermen(data.get("SORTEERNAAM EN", "")):
+                _voeg_zoekterm_toe(en_term, nl_naam)
+
+    for term_lower, doel_nl in zoek_koppelingen:
+        if term_lower not in werktekst_lower:
+            continue
+        pattern = r"(?<!\w)" + re.escape(term_lower) + r"(?!\w)"
+        if re.search(pattern, werktekst_lower):
+            gevonden_stoffen.append(doel_nl)
 
     # 3) Synoniemen van opgeslagen zuivere stoffen (korter dan 3 tekens negeren)
     if msds_bibliotheek:

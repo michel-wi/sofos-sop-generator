@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 from modules.afval import is_geldig_cas, schoon_cas_nummer
 from modules.berekeningen import check_cmr_status, extraheer_cmr_codes
+from modules.database import schoon_stofnaam
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 GEMINI_MODEL = DEFAULT_GEMINI_MODEL
@@ -463,8 +464,9 @@ def _bereken_kandidaat_score(
     3) Bonuspunten op basis van naamovereenkomst (incl. EN/NL ph->f, th->t, c->k)
     4) Kortste stofnaam als tie-breaker
     """
-    sorteernaam = str(row.get("SORTEERNAAM NL", "") or "").strip()
-    orig_name = str(row.get("original_name", "") or "").strip()
+    sorteernaam = schoon_stofnaam(row.get("SORTEERNAAM NL", ""))
+    sorteernaam_en = schoon_stofnaam(row.get("SORTEERNAAM EN", ""))
+    orig_name = schoon_stofnaam(row.get("original_name", ""))
     is_handmatig = 1 if bool(row.get("is_handmatig", False)) else 0
 
     score = 0
@@ -481,19 +483,33 @@ def _bereken_kandidaat_score(
     if kit_hits:
         score -= 50 + (len(kit_hits) - 1) * 15
 
-    # 3) Bonuspunten op naamovereenkomst
+    # 3) Bonuspunten op naamovereenkomst (NL, EN en original_name)
     sds_raw = str(sds_naam or "").strip().lower()
     sds_norm = _normaliseer_stofnaam_vergelijking(sds_naam)
     db_raw = sorteernaam.lower()
+    db_en_raw = sorteernaam_en.lower()
     db_norm = _normaliseer_stofnaam_vergelijking(sorteernaam)
+    db_en_norm = _normaliseer_stofnaam_vergelijking(sorteernaam_en)
     orig_norm = _normaliseer_stofnaam_vergelijking(orig_name)
 
     if sds_raw:
-        if db_raw == sds_raw or (orig_name and orig_name.lower() == sds_raw):
+        if (
+            db_raw == sds_raw
+            or (db_en_raw and db_en_raw == sds_raw)
+            or (orig_name and orig_name.lower() == sds_raw)
+        ):
             score += 65
-        elif sds_norm and (db_norm == sds_norm or (orig_norm and orig_norm == sds_norm)):
+        elif sds_norm and (
+            db_norm == sds_norm
+            or (db_en_norm and db_en_norm == sds_norm)
+            or (orig_norm and orig_norm == sds_norm)
+        ):
             score += 60
-        elif sds_norm and len(sds_norm) >= 4 and (sds_norm in db_norm or (db_norm and db_norm in sds_norm)):
+        elif sds_norm and len(sds_norm) >= 4 and (
+            sds_norm in db_norm
+            or (db_norm and db_norm in sds_norm)
+            or (db_en_norm and (sds_norm in db_en_norm or db_en_norm in sds_norm))
+        ):
             score += 25
         else:
             sds_tokens = {
@@ -503,7 +519,7 @@ def _bereken_kandidaat_score(
             }
             db_tokens = {
                 _normaliseer_stofnaam_vergelijking(t)
-                for t in re.split(r"[^A-Za-z0-9]+", db_raw)
+                for t in re.split(r"[^A-Za-z0-9]+", f"{db_raw} {db_en_raw}")
                 if len(t) >= 3
             }
             overlap = len((sds_tokens & db_tokens) - {""})
@@ -515,13 +531,15 @@ def _bereken_kandidaat_score(
 
 
 def _maak_db_match_dict(row, cas_col: str, match_type: str, mengsel_col: Optional[str] = None) -> dict:
-    sorteernaam = str(row.get("SORTEERNAAM NL", "")).strip()
+    sorteernaam = schoon_stofnaam(row.get("SORTEERNAAM NL", ""))
+    sorteernaam_en = schoon_stofnaam(row.get("SORTEERNAAM EN", ""))
     cas_val = schoon_cas_nummer(row.get(cas_col, ""))
     h_zinnen = _haal_h_zinnen_uit_row(row)
     cmr_raw = row.get("CMR", "")
     is_handmatig = bool(row.get("is_handmatig", False))
     return {
         "sorteernaam": sorteernaam,
+        "sorteernaam_en": sorteernaam_en,
         "cas_nummer": cas_val,
         "h_zinnen": h_zinnen,
         "cmr": cmr_raw,
@@ -558,19 +576,46 @@ def zoek_database_kandidaten(
                 sleutel = _bereken_kandidaat_score(row, naam, mengsel_col)
                 matches.append((sleutel, _maak_db_match_dict(row, cas_col, "cas", mengsel_col)))
 
-    # 2. Secundaire match op naam (exact of EN/NL-genormaliseerd op SORTEERNAAM NL / original_name)
+    # 2. Secundaire match op naam (exact of EN/NL-genormaliseerd op SORTEERNAAM NL, SORTEERNAAM EN / original_name)
     if not matches:
-        naam_clean = str(naam or "").strip().lower()
-        naam_norm = _normaliseer_stofnaam_vergelijking(naam)
+        naam_clean = schoon_stofnaam(naam).lower()
+        naam_norm = _normaliseer_stofnaam_vergelijking(naam_clean)
         if naam_clean:
             for _, row in df_stoffen.iterrows():
-                sorteernaam = str(row.get("SORTEERNAAM NL", "") or "").strip()
-                orig_name = str(row.get("original_name", "") or "").strip()
+                sorteernaam = schoon_stofnaam(row.get("SORTEERNAAM NL", ""))
+                if not sorteernaam:
+                    continue
+                sorteernaam_en = schoon_stofnaam(row.get("SORTEERNAAM EN", ""))
+                orig_name = schoon_stofnaam(row.get("original_name", ""))
+
+                en_kandidaten: list[str] = []
+                if sorteernaam_en:
+                    en_kandidaten.append(sorteernaam_en)
+                    # Basisnaam vóór ',', ' with ' of los achtervoegsel ' glacial'
+                    for basis in (
+                        re.split(r",\s+|,$", sorteernaam_en, maxsplit=1)[0].strip()
+                        if re.search(r",\s+|,$", sorteernaam_en)
+                        else "",
+                        re.split(r"\s+with\s+", sorteernaam_en, maxsplit=1, flags=re.IGNORECASE)[0].strip()
+                        if re.search(r"\s+with\s+", sorteernaam_en, flags=re.IGNORECASE)
+                        else "",
+                        re.sub(r"\s+glacial$", "", sorteernaam_en, flags=re.IGNORECASE).strip(),
+                    ):
+                        if len(basis) >= 5 and basis.lower() != sorteernaam_en.lower():
+                            en_kandidaten.append(basis)
+
+                heeft_en_match = any(
+                    cand.lower() == naam_clean
+                    or (naam_norm and _normaliseer_stofnaam_vergelijking(cand) == naam_norm)
+                    for cand in en_kandidaten
+                )
+
                 if (
                     sorteernaam.lower() == naam_clean
                     or (orig_name and orig_name.lower() == naam_clean)
                     or (naam_norm and _normaliseer_stofnaam_vergelijking(sorteernaam) == naam_norm)
                     or (naam_norm and orig_name and _normaliseer_stofnaam_vergelijking(orig_name) == naam_norm)
+                    or heeft_en_match
                 ):
                     sleutel = _bereken_kandidaat_score(row, naam, mengsel_col)
                     matches.append((sleutel, _maak_db_match_dict(row, cas_col, "naam", mengsel_col)))

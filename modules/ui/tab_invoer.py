@@ -14,7 +14,11 @@ from modules.berekeningen import (
     check_szw_cmr,
     formatteer_szw_cmr_bron,
 )
-from modules.database import laad_szw_cmr_lijst
+from modules.database import (
+    formatteer_stof_weergavenaam,
+    laad_szw_cmr_lijst,
+    schoon_stofnaam,
+)
 from modules.msds_bibliotheek import (
     download_msds_pdf_cached,
     format_synoniemen,
@@ -115,11 +119,13 @@ def render_tab_invoer(gekozen_stoffen, df_stoffen, supabase_client=None, szw_ind
                 stof_data = {}
                 is_handmatig = False
 
+        naam_en = schoon_stofnaam(stof_data.get('SORTEERNAAM EN', '')) if hasattr(stof_data, 'get') else ''
+        basis_display_naam = formatteer_stof_weergavenaam(stof, naam_en) or stof
         orig_name = stof_data.get('original_name', '') if hasattr(stof_data, 'get') else ''
         if pd.isna(orig_name) or str(orig_name).strip() == '' or str(orig_name).strip().lower() == 'nan':
-            display_naam = stof
+            display_naam = basis_display_naam
         else:
-            display_naam = f"{stof} ({str(orig_name).strip()})"
+            display_naam = f"{basis_display_naam} ({str(orig_name).strip()})"
 
         h_zinnen_db = stof_data.get('H-ZINNEN (TEKST', None) if hasattr(stof_data, 'get') else None
         if h_zinnen_db is None or pd.isna(h_zinnen_db) or str(h_zinnen_db).strip() in ('', 'Geen'):
@@ -671,6 +677,7 @@ def render_tab_invoer(gekozen_stoffen, df_stoffen, supabase_client=None, szw_ind
         st.divider()
         beoordelingen[stof] = {
             'display_naam': display_naam,
+            'sorteernaam_en': naam_en,
             'cas': cas_nummer,
             'h_zinnen': effectieve_h_zinnen,
             'damp': dampspanning,

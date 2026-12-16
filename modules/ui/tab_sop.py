@@ -14,7 +14,7 @@ from modules.berekeningen import (
     formatteer_szw_cmr_bron,
     heeft_ontbrekende_dampdruk_waarschuwing,
 )
-from modules.database import laad_szw_cmr_lijst
+from modules.database import formatteer_stof_weergavenaam, laad_szw_cmr_lijst
 from modules.msds_bibliotheek import (
     bouw_mengsel_regex,
     is_geldig_cas,
@@ -255,6 +255,15 @@ def formatteer_stop_strategie(sub: str, tech: str, org: str, pbm: str) -> str:
     )
 
 
+def _bepaal_sop_display_naam(stof: str, beoordeling: dict | None) -> str:
+    b = beoordeling or {}
+    naam_en = b.get("sorteernaam_en", "")
+    display = str(b.get("display_naam") or "").strip()
+    if display and display != stof:
+        return display
+    return formatteer_stof_weergavenaam(stof, naam_en) or display or stof
+
+
 def render_tab_sop(gekozen_stoffen, beoordelingen, supabase_client=None, msds_bibliotheek=None, szw_index=None):
     if msds_bibliotheek is None and supabase_client is not None:
         msds_bibliotheek = laad_msds_bibliotheek(supabase_client)
@@ -287,7 +296,7 @@ def render_tab_sop(gekozen_stoffen, beoordelingen, supabase_client=None, msds_bi
 
     for index, stof in enumerate(gekozen_stoffen):
         b = beoordelingen[stof]
-        display_naam = b['display_naam']
+        display_naam = _bepaal_sop_display_naam(stof, b)
         Ei, score_EM, exp_klasse = bereken_blootstellingsscore(
             b['damp'],
             b['vast'],

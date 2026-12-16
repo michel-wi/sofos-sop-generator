@@ -7,6 +7,7 @@ from supabase import create_client
 logger = logging.getLogger(__name__)
 
 _LEGE_WAARDEN = {"", "nan", "none", "null", "-", "–", "—", "n.v.t.", "nvt", "onbekend", "unknown"}
+_PLACEHOLDER_STOFNAMEN = {"", "nan", "none", "null", "-", "–", "—"}
 
 
 def _schoon_tekstveld(waarde) -> str:
@@ -16,6 +17,41 @@ def _schoon_tekstveld(waarde) -> str:
     if tekst.lower() in _LEGE_WAARDEN:
         return ""
     return tekst
+
+
+def schoon_stofnaam(waarde) -> str:
+    """Schoont een stofnaam (NL of EN) op en negeert placeholder-waarden zoals '', '-', '–', 'nan' en 'None'."""
+    if waarde is None or (not isinstance(waarde, str) and pd.isna(waarde)):
+        return ""
+    tekst = str(waarde).strip()
+    if tekst.lower() in _PLACEHOLDER_STOFNAMEN:
+        return ""
+    return tekst
+
+
+def formatteer_stof_weergavenaam(naam_nl, naam_en="") -> str:
+    """
+    Bouwt de centrale weergavenaam (zonder CAS) voor koppen en titels:
+    - Bij gevulde EN-naam die (case-insensitive) verschilt van NL: `SORTEERNAAM NL / SORTEERNAAM EN`
+    - Anders (leeg, placeholder of gelijk aan NL): `SORTEERNAAM NL`
+    """
+    nl_clean = schoon_stofnaam(naam_nl)
+    en_clean = schoon_stofnaam(naam_en)
+    if en_clean and en_clean.lower() != nl_clean.lower():
+        return f"{nl_clean} / {en_clean}"
+    return nl_clean
+
+
+def formatteer_stof_weergavelabel(naam_nl, naam_en="", cas="Onbekend") -> str:
+    """
+    Bouwt het weergavelabel voor stofselectie/dropdowns:
+    - Bij verschillende NL- en EN-naam: `SORTEERNAAM NL / SORTEERNAAM EN (CAS: ...)`
+    - Als EN leeg is of (case-insensitive) gelijk aan NL: `SORTEERNAAM NL (CAS: ...)`
+    """
+    weergavenaam = formatteer_stof_weergavenaam(naam_nl, naam_en)
+    cas_raw = "" if (cas is None or (not isinstance(cas, str) and pd.isna(cas))) else str(cas).strip()
+    cas_clean = "Onbekend" if (not cas_raw or cas_raw.lower() in {"nan", "none", "null"}) else cas_raw
+    return f"{weergavenaam} (CAS: {cas_clean})"
 
 
 def bouw_szw_cmr_index(rijen) -> dict:
@@ -142,11 +178,24 @@ def laad_chemicalien(_client):
         if data_handmatig:
             for row in data_handmatig:
                 row['is_handmatig'] = True
+                row.setdefault('SORTEERNAAM EN', '')
             all_data.extend(data_handmatig)
     except Exception:
         pass
 
-    return pd.DataFrame(all_data)
+    df = pd.DataFrame(all_data)
+    if df.empty:
+        return df
+
+    if "SORTEERNAAM EN" not in df.columns:
+        df["SORTEERNAAM EN"] = ""
+    else:
+        df["SORTEERNAAM EN"] = df["SORTEERNAAM EN"].apply(schoon_stofnaam)
+
+    if "SORTEERNAAM NL" in df.columns:
+        df["SORTEERNAAM NL"] = df["SORTEERNAAM NL"].apply(schoon_stofnaam)
+
+    return df
 
 
 def sla_handmatige_stof_op(client, naam, cas, h_zinnen, cmr, original_name):
@@ -165,24 +214,46 @@ def sla_handmatige_stof_op(client, naam, cas, h_zinnen, cmr, original_name):
 
 def bouw_stoffen_overzicht(df_stoffen, handmatige_stoffen_data):
     weergave_dict = {"-- Handmatig invoeren --": "-- Handmatig invoeren --"}
-    cas_col_global = next((col for col in df_stoffen.columns if 'cas' in col.lower()), 'CAS-NUMMER')
     db_stoffen_lijst = []
 
-    for _, row in df_stoffen.drop_duplicates(subset=['SORTEERNAAM NL']).iterrows():
-        naam = str(row.get('SORTEERNAAM NL', ''))
-        if pd.notnull(naam) and naam.strip() and naam.strip().lower() != 'nan':
-            naam = naam.strip()
-            db_stoffen_lijst.append(naam)
+    if df_stoffen is not None and not df_stoffen.empty and "SORTEERNAAM NL" in df_stoffen.columns:
+        cas_col_global = next((col for col in df_stoffen.columns if 'cas' in col.lower()), 'CAS-NUMMER')
+        heeft_en_col = "SORTEERNAAM EN" in df_stoffen.columns
+
+        gezien_nl: dict[str, tuple[str, str]] = {}
+        for _, row in df_stoffen.iterrows():
+            naam = schoon_stofnaam(row.get('SORTEERNAAM NL', ''))
+            if not naam:
+                continue
+            naam_en = schoon_stofnaam(row.get('SORTEERNAAM EN', '')) if heeft_en_col else ""
             cas = str(row.get(cas_col_global, 'Onbekend')).strip()
-            if cas.lower() == 'nan' or not cas:
+            if cas.lower() in {'nan', 'none', 'null'} or not cas:
                 cas = 'Onbekend'
-            weergave_dict[naam] = f"{naam} (CAS: {cas})"
 
-    for naam, data in handmatige_stoffen_data.items():
-        cas = str(data.get('CAS-NUMMER', 'Onbekend')).strip()
-        if cas.lower() == 'nan' or not cas:
+            if naam not in gezien_nl:
+                gezien_nl[naam] = (naam_en, cas)
+                db_stoffen_lijst.append(naam)
+            else:
+                bestaande_en, bestaande_cas = gezien_nl[naam]
+                nieuwe_en = bestaande_en or naam_en
+                nieuwe_cas = bestaande_cas if bestaande_cas != 'Onbekend' else cas
+                gezien_nl[naam] = (nieuwe_en, nieuwe_cas)
+
+        for naam, (naam_en, cas) in gezien_nl.items():
+            weergave_dict[naam] = formatteer_stof_weergavelabel(naam, naam_en, cas)
+
+    for naam, data in (handmatige_stoffen_data or {}).items():
+        naam_clean = schoon_stofnaam(naam)
+        if not naam_clean:
+            continue
+        data_dict = data if isinstance(data, dict) else {}
+        naam_en = schoon_stofnaam(data_dict.get('SORTEERNAAM EN', ''))
+        cas = str(data_dict.get('CAS-NUMMER', 'Onbekend')).strip()
+        if cas.lower() in {'nan', 'none', 'null'} or not cas:
             cas = 'Onbekend'
-        weergave_dict[naam] = f"{naam} (CAS: {cas})"
+        weergave_dict[naam_clean] = formatteer_stof_weergavelabel(naam_clean, naam_en, cas)
 
-    complete_stoffen_lijst = sorted(list(set(db_stoffen_lijst + list(handmatige_stoffen_data.keys()))))
+    handmatige_namen = [schoon_stofnaam(k) for k in (handmatige_stoffen_data or {}).keys()]
+    handmatige_namen = [k for k in handmatige_namen if k]
+    complete_stoffen_lijst = sorted(list(set(db_stoffen_lijst + handmatige_namen)))
     return weergave_dict, db_stoffen_lijst, complete_stoffen_lijst

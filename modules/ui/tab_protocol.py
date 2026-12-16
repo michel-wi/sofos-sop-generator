@@ -92,10 +92,12 @@ def _registreer_protocol_sds_synoniemen(
 
 
 def _format_kandidaat_label(kandidaat: dict) -> str:
-    naam = kandidaat["sorteernaam"]
+    naam = str(kandidaat.get("sorteernaam") or "").strip()
+    naam_en = str(kandidaat.get("sorteernaam_en") or "").strip()
+    label = f"{naam} / {naam_en}" if (naam_en and naam_en.lower() != naam.lower()) else naam
     if kandidaat.get("is_mengsel"):
-        return f"{naam} [mengsel]"
-    return naam
+        return f"{label} [mengsel]"
+    return label
 
 
 def _format_mengsel_optie_label(rij: dict) -> str:
@@ -1159,7 +1161,7 @@ def render_tab_protocol(
             st.session_state["gekozen_stoffen_select"].append(s)
 
     gekozen_stoffen = st.multiselect(
-        "Stoffen voor dit protocol (Zoek op naam of CAS-nummer) / Substances for this protocol:",
+        "Stoffen voor dit protocol (Zoek op NL/EN naam of CAS-nummer) / Substances for this protocol:",
         complete_stoffen_lijst,
         key="gekozen_stoffen_select",
         format_func=lambda x: weergave_dict.get(x, x),
@@ -1178,7 +1180,7 @@ def render_tab_protocol(
 
         if is_synoniem:
             koppel_keuze = st.selectbox(
-                "Koppel aan bestaande stof (Zoek op original name of CAS):",
+                "Koppel aan bestaande stof (Zoek op NL/EN naam of CAS):",
                 ["-- Handmatig invoeren --"] + sorted(db_stoffen_lijst),
                 format_func=lambda x: weergave_dict.get(x, x),
             )
