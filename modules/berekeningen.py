@@ -89,7 +89,188 @@ def bereken_coshh_klasse(h_zinnen_tekst):
     return hoogste_klasse
 
 
-def check_cmr_status(h_zinnen_tekst, db_cmr_val="") -> bool:
+_LEGE_SZW_WAARDEN = {
+    "",
+    "nan",
+    "none",
+    "null",
+    "-",
+    "–",
+    "—",
+    "n.v.t.",
+    "nvt",
+    "onbekend",
+    "unknown",
+}
+
+
+def _normaliseer_szw_input(waarde) -> str:
+    if waarde is None or (not isinstance(waarde, str) and pd.isna(waarde)):
+        return ""
+    tekst = str(waarde).strip()
+    if tekst.lower() in _LEGE_SZW_WAARDEN:
+        return ""
+    return tekst
+
+
+def _lege_szw_match() -> dict:
+    return {
+        "is_szw_cmr": False,
+        "match_type": None,
+        "cas_nummer": None,
+        "cmr_categorie": "",
+        "szw_naam": "",
+        "is_carcinogeen": False,
+        "is_mutageen": False,
+        "is_reprotoxisch": False,
+        "repro_vruchtbaarheid": "",
+        "repro_ontwikkeling": "",
+        "repro_borstvoeding": False,
+        "lijst_versie": "",
+        "matches": [],
+    }
+
+
+def _bouw_szw_match_resultaat(rijen: list[dict], match_type: str) -> dict:
+    eerste = rijen[0]
+    is_c = any(bool(r.get("is_carcinogeen")) for r in rijen)
+    is_m = any(bool(r.get("is_mutageen")) for r in rijen)
+    is_r = any(bool(r.get("is_reprotoxisch")) for r in rijen)
+
+    if len(rijen) == 1:
+        categorie = str(eerste.get("cmr_categorie") or "").strip()
+    else:
+        cat_delen = []
+        if is_c or any("C" in str(r.get("cmr_categorie") or "").upper().split("/") for r in rijen):
+            cat_delen.append("C")
+        if is_m or any("M" in str(r.get("cmr_categorie") or "").upper().split("/") for r in rijen):
+            cat_delen.append("M")
+        if is_r or any("R" in str(r.get("cmr_categorie") or "").upper().split("/") for r in rijen):
+            cat_delen.append("R")
+        categorie = "/".join(cat_delen) if cat_delen else str(eerste.get("cmr_categorie") or "").strip()
+
+    return {
+        "is_szw_cmr": True,
+        "match_type": match_type,
+        "cas_nummer": eerste.get("cas_nummer"),
+        "cmr_categorie": categorie,
+        "szw_naam": str(eerste.get("naam") or "").strip(),
+        "is_carcinogeen": is_c,
+        "is_mutageen": is_m,
+        "is_reprotoxisch": is_r,
+        "repro_vruchtbaarheid": str(eerste.get("repro_vruchtbaarheid") or "").strip(),
+        "repro_ontwikkeling": str(eerste.get("repro_ontwikkeling") or "").strip(),
+        "repro_borstvoeding": any(bool(r.get("repro_borstvoeding")) for r in rijen),
+        "lijst_versie": str(eerste.get("lijst_versie") or "").strip(),
+        "matches": list(rijen),
+    }
+
+
+def check_szw_cmr(cas_nummer, stofnaam, szw_index, extra_cas_nummers=None) -> dict:
+    """
+    Controleert een stof tegen de SZW-CMR-lijst (Gezondheidsraad / Staatscourant):
+    1) Primair: als `cas_nummer` bekend/niet-leeg is -> UITSLUITEND exacte CAS-match (geen naam-fallback!).
+    2) Mengselcomponenten: als `extra_cas_nummers` zijn meegegeven -> controleer alle component-CAS-nummers.
+    3) Fallback op naam/synoniem: ALLEEN als `cas_nummer` leeg/onbekend is (en geen component-CAS match),
+       exacte case-insensitive match op `naam` of los synoniem in `szw_index["op_naam"]`.
+    """
+    if not isinstance(szw_index, dict):
+        return _lege_szw_match()
+
+    op_cas = szw_index.get("op_cas") or {}
+    op_naam = szw_index.get("op_naam") or {}
+
+    cas_clean = _normaliseer_szw_input(cas_nummer)
+
+    # Stap 1: Primair op bekend CAS-nummer
+    if cas_clean:
+        if cas_clean in op_cas:
+            return _bouw_szw_match_resultaat([op_cas[cas_clean]], "CAS")
+
+    # Stap 2: Eventuele mengselcomponenten (extra_cas_nummers)
+    if extra_cas_nummers:
+        component_hits: list[dict] = []
+        gezien_cas: set[str] = set()
+        for extra_cas in extra_cas_nummers:
+            extra_clean = _normaliseer_szw_input(extra_cas)
+            if extra_clean and extra_clean in op_cas and extra_clean not in gezien_cas:
+                gezien_cas.add(extra_clean)
+                component_hits.append(op_cas[extra_clean])
+        if component_hits:
+            return _bouw_szw_match_resultaat(component_hits, "COMPONENT_CAS")
+
+    # Als er een bekend CAS-nummer was maar niet op de SZW-lijst -> GEEN fallback naar naamzoeken!
+    if cas_clean:
+        return _lege_szw_match()
+
+    # Stap 3: Alleen bij ontbrekend/leeg CAS-nummer -> exacte case-insensitive match op naam/synoniem
+    naam_clean = _normaliseer_szw_input(stofnaam)
+    if not naam_clean:
+        return _lege_szw_match()
+
+    naam_hit = op_naam.get(naam_clean.lower())
+    if naam_hit:
+        return _bouw_szw_match_resultaat([naam_hit], "NAAM")
+
+    return _lege_szw_match()
+
+
+def _formatteer_enkele_szw_rij(rij: dict, engels: bool = False) -> str:
+    cat = str(rij.get("cmr_categorie") or "").strip() or "CMR"
+    naam = str(rij.get("naam") or "").strip()
+    repro_delen: list[str] = []
+    vrucht = str(rij.get("repro_vruchtbaarheid") or "").strip()
+    ontw = str(rij.get("repro_ontwikkeling") or "").strip()
+    borst = bool(rij.get("repro_borstvoeding", False))
+
+    if vrucht:
+        repro_delen.append(f"{'Fertility' if engels else 'Vruchtbaarheid'}: {vrucht}")
+    if ontw:
+        repro_delen.append(f"{'Development' if engels else 'Ontwikkeling'}: {ontw}")
+    if borst:
+        repro_delen.append("Lactation" if engels else "Borstvoeding")
+
+    repro_txt = f" ({', '.join(repro_delen)})" if repro_delen else ""
+    if naam:
+        return f"{cat} — {naam}{repro_txt}"
+    return f"{cat}{repro_txt}"
+
+
+def formatteer_szw_cmr_bron(szw_result: dict | None, engels: bool = False) -> str:
+    """
+    Formatteert een SZW-CMR match naar een leesbare bronmelding, bijv.:
+    `SZW-lijst (juli 2026): C/R — ethanol (Vruchtbaarheid: 1A, Ontwikkeling: 1A, Borstvoeding)`.
+    """
+    if not szw_result or not szw_result.get("is_szw_cmr"):
+        return ""
+    versie = str(szw_result.get("lijst_versie") or "").strip()
+    prefix = "SZW list" if engels else "SZW-lijst"
+    if versie:
+        prefix = f"{prefix} ({versie})"
+
+    matches = szw_result.get("matches") or []
+    if matches:
+        details = "; ".join(_formatteer_enkele_szw_rij(m, engels=engels) for m in matches)
+    else:
+        details = _formatteer_enkele_szw_rij(
+            {
+                "cmr_categorie": szw_result.get("cmr_categorie"),
+                "naam": szw_result.get("szw_naam"),
+                "repro_vruchtbaarheid": szw_result.get("repro_vruchtbaarheid"),
+                "repro_ontwikkeling": szw_result.get("repro_ontwikkeling"),
+                "repro_borstvoeding": szw_result.get("repro_borstvoeding"),
+            },
+            engels=engels,
+        )
+    return f"{prefix}: {details}"
+
+
+def check_cmr_status(
+    h_zinnen_tekst,
+    db_cmr_val="",
+    is_cmr_sds: bool = False,
+    is_szw_cmr: bool = False,
+) -> bool:
     if db_cmr_val is None or (not isinstance(db_cmr_val, bool) and pd.isna(db_cmr_val)):
         db_is_cmr = False
     elif isinstance(db_cmr_val, bool):
@@ -101,7 +282,12 @@ def check_cmr_status(h_zinnen_tekst, db_cmr_val="") -> bool:
             or 'true' in db_str
             or '1' in db_str
         )
-    return bool(db_is_cmr or extraheer_cmr_codes(h_zinnen_tekst))
+    return bool(
+        db_is_cmr
+        or extraheer_cmr_codes(h_zinnen_tekst)
+        or bool(is_cmr_sds)
+        or bool(is_szw_cmr)
+    )
 
 
 def bepaal_risico_kleur(coshh, exp_klasse, is_cmr):

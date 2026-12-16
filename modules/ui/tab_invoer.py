@@ -9,7 +9,12 @@ from modules.afval import (
     is_anorganisch_fosfaatzout,
     schoon_cas_nummer,
 )
-from modules.berekeningen import check_cmr_status
+from modules.berekeningen import (
+    check_cmr_status,
+    check_szw_cmr,
+    formatteer_szw_cmr_bron,
+)
+from modules.database import laad_szw_cmr_lijst
 from modules.msds_bibliotheek import (
     download_msds_pdf_cached,
     format_synoniemen,
@@ -80,13 +85,15 @@ def _format_bib_infobalk(bib_sds: dict) -> str:
     return f"📚 **Opgeslagen SDS gevonden{meta_txt}** — gegevens automatisch ingevuld"
 
 
-def render_tab_invoer(gekozen_stoffen, df_stoffen, supabase_client=None):
+def render_tab_invoer(gekozen_stoffen, df_stoffen, supabase_client=None, szw_index=None):
     st.session_state.setdefault("sds_prefill_pending", {})
     st.session_state.setdefault("sds_sessie_overrides", {})
     st.session_state.setdefault("sds_bib_toegepast", {})
     st.session_state.setdefault("sds_handmatig_aangepast", {})
 
     bibliotheek = laad_msds_bibliotheek(supabase_client)
+    if szw_index is None and supabase_client is not None:
+        szw_index = laad_szw_cmr_lijst(supabase_client)
 
     st.header("Stap 1-3: Basisgegevens & STOP-strategie / Basic Data & STOP Strategy")
 
@@ -189,12 +196,29 @@ def render_tab_invoer(gekozen_stoffen, df_stoffen, supabase_client=None):
             if override and override.get("h_zinnen_tekst")
             else h_zinnen_db
         )
-        effectieve_is_cmr = bool(sofos_is_cmr or (override.get("is_cmr", False) if override else False))
 
         componenten_lijst = (
             (stof_data.get("componenten_json") if hasattr(stof_data, "get") else None)
             or (bib_sds.get("componenten_json") if bib_sds and bib_sds.get("type_product") == "mengsel" else None)
             or []
+        )
+        extra_component_cas = [
+            c.get("cas_nummer")
+            for c in componenten_lijst
+            if isinstance(c, dict) and c.get("cas_nummer")
+        ]
+        szw_match = check_szw_cmr(
+            cas_clean,
+            stof,
+            szw_index,
+            extra_cas_nummers=extra_component_cas,
+        )
+        sds_override_cmr = bool(override.get("is_cmr", False) if override else False)
+        effectieve_is_cmr = check_cmr_status(
+            effectieve_h_zinnen,
+            sofos_is_cmr,
+            is_cmr_sds=sds_override_cmr,
+            is_szw_cmr=szw_match["is_szw_cmr"],
         )
 
         # Voorgestelde afvalcategorie bij pending of verse bibliotheek-prefill zetten
@@ -220,7 +244,7 @@ def render_tab_invoer(gekozen_stoffen, df_stoffen, supabase_client=None):
         sub_key = f"sub_{stof}"
         if sub_key not in st.session_state:
             st.session_state[sub_key] = bepaal_standaard_substitutie(effectieve_is_cmr)
-        elif pending or bib_nieuw_toegepast:
+        elif pending or bib_nieuw_toegepast or szw_match["is_szw_cmr"]:
             st.session_state[sub_key] = werk_substitutie_bij_na_sds(
                 st.session_state.get(sub_key),
                 effectieve_is_cmr,
@@ -230,7 +254,10 @@ def render_tab_invoer(gekozen_stoffen, df_stoffen, supabase_client=None):
         if is_handmatig:
             st.caption("*(Handmatig toegevoegde stof / Manually added substance)*")
         if effectieve_is_cmr:
-            st.error("⚠️ **Let op / Notice:** Deze stof is herkend als **CMR-stof / CMR Substance**!")
+            cmr_melding = "⚠️ **Let op / Notice:** Deze stof is herkend als **CMR-stof / CMR Substance**!"
+            if szw_match["is_szw_cmr"]:
+                cmr_melding += f"\n\n📋 **{formatteer_szw_cmr_bron(szw_match)}**"
+            st.error(cmr_melding)
         st.info(f"**CAS:** {cas_nummer} | **H-zinnen / H-statements:** {effectieve_h_zinnen}")
 
         osha_afgeleid = bool(
@@ -655,6 +682,9 @@ def render_tab_invoer(gekozen_stoffen, df_stoffen, supabase_client=None):
             'd_val': d,
             'f_val': f,
             'is_cmr': effectieve_is_cmr,
+            'sofos_is_cmr': sofos_is_cmr,
+            'sds_is_cmr': sds_override_cmr,
+            'szw_cmr': szw_match,
             'sub': substitutie,
             'tech': technisch,
             'org': organisatorisch,

@@ -5,6 +5,7 @@ from modules.database import (
     bouw_stoffen_overzicht,
     init_connection,
     laad_chemicalien,
+    laad_szw_cmr_lijst,
 )
 from modules.ui.inactiviteit import injecteer_inactiviteit_timer
 from modules.ui.tab_invoer import render_tab_invoer
@@ -34,6 +35,7 @@ if not check_password():
 
 supabase_client = init_connection()
 df_stoffen = laad_chemicalien(supabase_client)
+szw_index = laad_szw_cmr_lijst(supabase_client)
 
 if df_stoffen.empty:
     st.error("Databasefout. Controleer je Secrets en verbinding.")
@@ -53,10 +55,21 @@ with tab1:
         weergave_dict,
         db_stoffen_lijst,
         complete_stoffen_lijst,
+        szw_index=szw_index,
     )
 
 with tab2:
-    beoordelingen = render_tab_invoer(gekozen_stoffen, df_stoffen, supabase_client=supabase_client)
+    beoordelingen = render_tab_invoer(
+        gekozen_stoffen,
+        df_stoffen,
+        supabase_client=supabase_client,
+        szw_index=szw_index,
+    )
 
 with tab3:
-    render_tab_sop(gekozen_stoffen, beoordelingen, supabase_client=supabase_client)
+    render_tab_sop(
+        gekozen_stoffen,
+        beoordelingen,
+        supabase_client=supabase_client,
+        szw_index=szw_index,
+    )

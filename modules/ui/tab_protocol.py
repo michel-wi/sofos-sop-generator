@@ -1,7 +1,11 @@
 import streamlit as st
 
-from modules.berekeningen import check_cmr_status
-from modules.database import sla_handmatige_stof_op
+from modules.berekeningen import (
+    check_cmr_status,
+    check_szw_cmr,
+    formatteer_szw_cmr_bron,
+)
+from modules.database import laad_szw_cmr_lijst, sla_handmatige_stof_op
 from modules.msds_bibliotheek import (
     download_msds_pdf_cached,
     format_synoniemen,
@@ -302,6 +306,7 @@ def _render_sds_controlescherm(
     df_stoffen,
     supabase_client,
     bibliotheek: dict,
+    szw_index: dict | None = None,
 ):
     bron = st.session_state.get("tab1_sds_bron", "upload")
     bib_rij = st.session_state.get("tab1_sds_bibliotheek_rij")
@@ -347,7 +352,8 @@ def _render_sds_controlescherm(
         zuiver_conc = 100.0
         if resultaat.componenten:
             zuiver_conc = resultaat.componenten[0].concentratie_pct
-        is_cmr_sds = check_cmr_status(resultaat.h_zinnen, "")
+        szw_zuiver = check_szw_cmr(resultaat.cas_nummer, resultaat.productnaam, szw_index)
+        is_cmr_sds = check_cmr_status(resultaat.h_zinnen, "", is_szw_cmr=szw_zuiver["is_szw_cmr"])
 
         m1, m2, m3, m4 = st.columns(4)
         m1.metric("CAS-nummer", resultaat.cas_nummer or "Onbekend")
@@ -357,10 +363,12 @@ def _render_sds_controlescherm(
 
         st.write(
             f"**H-zinnen (Rubriek 2):** {h_zinnen_top} | "
-            f"**CMR (SDS):** {'Ja ⚠️' if is_cmr_sds else 'Nee'} | "
+            f"**CMR (SDS / SZW):** {'Ja ⚠️' if is_cmr_sds else 'Nee'} | "
             f"**Concentratie:** {zuiver_conc:g}%"
             + (f" | **OEL:** {resultaat.oel_mg_m3:g} mg/m³" if resultaat.oel_mg_m3 is not None else "")
         )
+        if szw_zuiver["is_szw_cmr"]:
+            st.warning(f"📋 **{formatteer_szw_cmr_bron(szw_zuiver)}**")
         if resultaat.h_zinnen_afgeleid_uit_tekst:
             st.caption("ℹ️ *H-zinnen afgeleid uit US OSHA/GHS-gevarenzinnen — controleer a.u.b.*")
 
@@ -390,10 +398,15 @@ def _render_sds_controlescherm(
                 f"(via {db_match['match_type'].upper()}, CAS: {db_match['cas_nummer'] or 'Onbekend'})"
             )
             merge_info = merge_sofos_met_sds(db_match["h_zinnen"], db_match["cmr"], resultaat.h_zinnen)
+            gecombineerde_cmr_pure = check_cmr_status(
+                merge_info["h_zinnen_tekst"],
+                merge_info["is_cmr"],
+                is_szw_cmr=szw_zuiver["is_szw_cmr"],
+            )
             st.write(
                 f"**SOFOS H-zinnen:** {db_match['h_zinnen']} | "
                 f"**Samengevoegde H-zinnen (additief):** {merge_info['h_zinnen_tekst']} | "
-                f"**CMR-status:** {'Ja ⚠️' if merge_info['is_cmr'] else 'Nee'}"
+                f"**CMR-status:** {'Ja ⚠️' if gecombineerde_cmr_pure else 'Nee'}"
             )
             if merge_info["heeft_sofos_behouden_melding"]:
                 behouden_delen = []
@@ -482,8 +495,8 @@ def _render_sds_controlescherm(
                     key=f"tab1_sds_new_h_{run_id}",
                 )
                 edit_cmr = st.checkbox(
-                    "CMR-stof (automatisch o.b.v. H340/H341/H350/H351/H360/H361/H362)",
-                    value=check_cmr_status(edit_h, ""),
+                    "CMR-stof (automatisch o.b.v. H340/H341/H350/H351/H360/H361/H362 of SZW-lijst)",
+                    value=check_cmr_status(edit_h, "", is_szw_cmr=szw_zuiver["is_szw_cmr"]),
                     key=f"tab1_sds_new_cmr_{run_id}",
                 )
 
@@ -630,7 +643,13 @@ def _render_sds_controlescherm(
         return
 
     # Mengsel-controlescherm
-    is_cmr_mengsel = check_cmr_status(resultaat.h_zinnen, "")
+    szw_mengsel = check_szw_cmr(
+        resultaat.cas_nummer,
+        resultaat.productnaam,
+        szw_index,
+        extra_cas_nummers=[c.cas_nummer for c in (resultaat.componenten or []) if c.cas_nummer],
+    )
+    is_cmr_mengsel = check_cmr_status(resultaat.h_zinnen, "", is_szw_cmr=szw_mengsel["is_szw_cmr"])
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Product (Rubriek 1)", resultaat.productnaam)
     m2.metric("Aggregatietoestand", agg_label)
@@ -638,8 +657,10 @@ def _render_sds_controlescherm(
     m4.metric("Vlampunt", vlampunt_label)
     st.write(
         f"**Mengsel H-zinnen (Rubriek 2):** {h_zinnen_top} | "
-        f"**CMR (Rubriek 2):** {'Ja ⚠️' if is_cmr_mengsel else 'Nee'}"
+        f"**CMR (Rubriek 2 / SZW):** {'Ja ⚠️' if is_cmr_mengsel else 'Nee'}"
     )
+    if szw_mengsel["is_szw_cmr"]:
+        st.warning(f"📋 **{formatteer_szw_cmr_bron(szw_mengsel)}**")
     if resultaat.h_zinnen_afgeleid_uit_tekst:
         st.caption("ℹ️ *H-zinnen afgeleid uit US OSHA/GHS-gevarenzinnen — controleer a.u.b.*")
 
@@ -652,7 +673,8 @@ def _render_sds_controlescherm(
             db_match = koppel_component_aan_database(comp.cas_nummer, comp.naam, df_stoffen)
             kandidaten = db_match.get("kandidaten", [db_match]) if db_match else []
             comp_h_tekst = ", ".join(comp.h_zinnen) if comp.h_zinnen else "Geen"
-            comp_cmr = check_cmr_status(comp.h_zinnen, "")
+            szw_comp = check_szw_cmr(comp.cas_nummer, comp.naam, szw_index)
+            comp_cmr = check_cmr_status(comp.h_zinnen, "", is_szw_cmr=szw_comp["is_szw_cmr"])
 
             row_cols = st.columns([0.5, 2.0, 1.2, 2.1, 2.2])
             with row_cols[0]:
@@ -695,7 +717,8 @@ def _render_sds_controlescherm(
                     st.info("Nieuw")
                     st.caption("Niet in SOFOS")
             with row_cols[4]:
-                st.caption(f"**SDS H:** {comp_h_tekst}" + (" | **CMR ⚠️**" if comp_cmr else ""))
+                szw_comp_tag = f" | **SZW: {szw_comp['cmr_categorie']}**" if szw_comp["is_szw_cmr"] else ""
+                st.caption(f"**SDS H:** {comp_h_tekst}" + (" | **CMR ⚠️**" if comp_cmr else "") + szw_comp_tag)
                 if gekozen_match:
                     merge_preview = merge_sofos_met_sds(
                         gekozen_match["h_zinnen"], gekozen_match["cmr"], comp.h_zinnen
@@ -953,13 +976,22 @@ def _render_sds_controlescherm(
             st.rerun()
 
 
-def render_tab_protocol(df_stoffen, supabase_client, weergave_dict, db_stoffen_lijst, complete_stoffen_lijst):
+def render_tab_protocol(
+    df_stoffen,
+    supabase_client,
+    weergave_dict,
+    db_stoffen_lijst,
+    complete_stoffen_lijst,
+    szw_index=None,
+):
     st.session_state.setdefault("sds_prefill_pending", {})
     st.session_state.setdefault("sds_sessie_overrides", {})
     st.session_state.setdefault("pending_selectie_stoffen", [])
     st.session_state.setdefault("protocol_sds_synoniemen", {})
 
     bibliotheek = laad_msds_bibliotheek(supabase_client)
+    if szw_index is None and supabase_client is not None:
+        szw_index = laad_szw_cmr_lijst(supabase_client)
 
     st.header("Document of Protocol Analyseren / Analyze Document")
     upload_file = st.file_uploader("Upload PDF of TXT bestand / Upload file", type=['pdf', 'txt'])
@@ -1103,6 +1135,7 @@ def render_tab_protocol(df_stoffen, supabase_client, weergave_dict, db_stoffen_l
                 df_stoffen,
                 supabase_client,
                 bibliotheek,
+                szw_index=szw_index,
             )
 
     st.markdown("---")
@@ -1156,7 +1189,12 @@ def render_tab_protocol(df_stoffen, supabase_client, weergave_dict, db_stoffen_l
                 final_orig = koppel_keuze
                 final_cas = str(match_row.get('CAS-NUMMER', ''))
                 final_h = str(match_row.get('H-ZINNEN (TEKST)', ''))
-                is_cmr_calc = check_cmr_status(final_h, match_row.get('CMR', ''))
+                szw_handmatig = check_szw_cmr(final_cas, koppel_keuze, szw_index)
+                is_cmr_calc = check_cmr_status(
+                    final_h,
+                    match_row.get('CMR', ''),
+                    is_szw_cmr=szw_handmatig["is_szw_cmr"],
+                )
                 final_cmr = "Aangevinkt" if is_cmr_calc else "Uitgevinkt"
 
                 st.text_input("Original name (Oorspronkelijke naam)", value=final_orig, disabled=True)

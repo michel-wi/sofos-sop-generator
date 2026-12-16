@@ -6,7 +6,11 @@ from modules.ui.tab_invoer import (
     bepaal_standaard_substitutie,
     werk_substitutie_bij_na_sds,
 )
-from modules.ui.tab_sop import annoteer_werkprotocol, formatteer_stop_strategie
+from modules.ui.tab_sop import (
+    annoteer_werkprotocol,
+    formatteer_handeling,
+    formatteer_stop_strategie,
+)
 
 
 class TestStandaardSubstitutie(unittest.TestCase):
@@ -58,6 +62,45 @@ class TestStopStrategieOpmaak(unittest.TestCase):
             "- **PBM / PPE:** *Labjas, bril, handschoenen / Lab coat, goggles, gloves.*",
         )
         self.assertNotIn(" | ", tekst)
+
+
+class TestHandelingOpmaak(unittest.TestCase):
+    def test_alle_vier_handelingsvelden_op_eigen_bulletregel_zonder_tuple_haakjes(self):
+        tekst = formatteer_handeling(
+            ("2. Very small quantities (1 g or ml), pipetting, weighing / Zeer klein, pipetteren, wegen", 0.03),
+            ("1. Work in a fume hood / Werk in een zuurkast", 0.03),
+            ("a. 1 to 30 minutes at a time / 1 tot 30 minuten per keer", 0.06),
+            ("d. Once a week / Een keer per week", 0.2),
+        )
+        regels = tekst.splitlines()
+        self.assertEqual(len(regels), 5)
+        self.assertEqual(regels[0], "**Handeling / Handling:**")
+        self.assertEqual(
+            regels[1],
+            "- **Hoeveelheid / Quantity:** *2. Very small quantities (1 g or ml), pipetting, weighing / Zeer klein, pipetteren, wegen*",
+        )
+        self.assertEqual(
+            regels[2],
+            "- **Ventilatie / Ventilation:** *1. Work in a fume hood / Werk in een zuurkast*",
+        )
+        self.assertEqual(
+            regels[3],
+            "- **Tijdsduur / Duration:** *a. 1 to 30 minutes at a time / 1 tot 30 minuten per keer*",
+        )
+        self.assertEqual(
+            regels[4],
+            "- **Frequentie / Frequency:** *d. Once a week / Een keer per week*",
+        )
+        self.assertNotIn("0.06", tekst)
+        self.assertNotIn("('", tekst)
+
+    def test_negeert_lege_waarden(self):
+        tekst = formatteer_handeling("2. Very small quantities", "", None, ("d. Once a week", 0.2))
+        regels = tekst.splitlines()
+        self.assertEqual(len(regels), 3)
+        self.assertEqual(regels[0], "**Handeling / Handling:**")
+        self.assertEqual(regels[1], "- **Hoeveelheid / Quantity:** *2. Very small quantities*")
+        self.assertEqual(regels[2], "- **Frequentie / Frequency:** *d. Once a week*")
 
 
 class TestAnnoteerWerkprotocol(unittest.TestCase):

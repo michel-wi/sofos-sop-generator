@@ -7,9 +7,14 @@ from modules.berekeningen import (
     bepaal_risico_kleur,
     bereken_blootstellingsscore,
     bereken_coshh_klasse,
+    check_cmr_status,
+    check_szw_cmr,
+    extraheer_cmr_codes,
     formatteer_blootstellingsscore,
+    formatteer_szw_cmr_bron,
     heeft_ontbrekende_dampdruk_waarschuwing,
 )
+from modules.database import laad_szw_cmr_lijst
 from modules.msds_bibliotheek import (
     bouw_mengsel_regex,
     is_geldig_cas,
@@ -212,6 +217,32 @@ def annoteer_werkprotocol(
     return gecombineerd.sub(_vervang, protocol_tekst)
 
 
+def _extraheer_handeling_label(waarde) -> str:
+    if isinstance(waarde, (tuple, list)):
+        waarde = waarde[0] if waarde else ""
+    return str(waarde or "").strip()
+
+
+def formatteer_handeling(
+    hoeveelheid=None,
+    ventilatie=None,
+    tijdsduur=None,
+    frequentie=None,
+) -> str:
+    regels = ["**Handeling / Handling:**"]
+    velden = [
+        ("Hoeveelheid / Quantity", hoeveelheid),
+        ("Ventilatie / Ventilation", ventilatie),
+        ("Tijdsduur / Duration", tijdsduur),
+        ("Frequentie / Frequency", frequentie),
+    ]
+    for label, waarde in velden:
+        tekst = _extraheer_handeling_label(waarde)
+        if tekst:
+            regels.append(f"- **{label}:** *{tekst}*")
+    return "\n".join(regels)
+
+
 def formatteer_stop_strategie(sub: str, tech: str, org: str, pbm: str) -> str:
     return "\n".join(
         [
@@ -224,9 +255,11 @@ def formatteer_stop_strategie(sub: str, tech: str, org: str, pbm: str) -> str:
     )
 
 
-def render_tab_sop(gekozen_stoffen, beoordelingen, supabase_client=None, msds_bibliotheek=None):
+def render_tab_sop(gekozen_stoffen, beoordelingen, supabase_client=None, msds_bibliotheek=None, szw_index=None):
     if msds_bibliotheek is None and supabase_client is not None:
         msds_bibliotheek = laad_msds_bibliotheek(supabase_client)
+    if szw_index is None and supabase_client is not None:
+        szw_index = laad_szw_cmr_lijst(supabase_client)
 
     st.markdown("## Standard Operating Procedure (SOP)")
     st.markdown(f"**Document-ID:** SOP-{datetime.now().strftime('%Y-%m-%d')}")
@@ -266,17 +299,50 @@ def render_tab_sop(gekozen_stoffen, beoordelingen, supabase_client=None, msds_bi
             concentratie=b.get('concentratie', 100.0),
         )
         coshh = bereken_coshh_klasse(b['h_zinnen'])
-        risico_kleur = bepaal_risico_kleur(coshh, exp_klasse, b['is_cmr'])
+        szw_match = b.get('szw_cmr')
+        if szw_match is None and szw_index is not None:
+            szw_match = check_szw_cmr(b.get('cas'), stof, szw_index)
+        is_szw_cmr = bool(szw_match and szw_match.get('is_szw_cmr'))
+        is_cmr_definitief = check_cmr_status(
+            b.get('h_zinnen', ''),
+            b.get('is_cmr', False),
+            is_cmr_sds=bool(b.get('sds_is_cmr', False)),
+            is_szw_cmr=is_szw_cmr,
+        )
+        risico_kleur = bepaal_risico_kleur(coshh, exp_klasse, is_cmr_definitief)
 
         st.markdown(f"#### 2.{index+1} {display_naam} (CAS: {b['cas']})")
         if b.get('is_handmatig'):
             st.info(
                 "ℹ️ **Advies / Notice:** Deze stof is handmatig toegevoegd. Raadpleeg altijd het Veiligheidsinformatieblad (SDS) van de leverancier. Indien deze stof veel gebruikt wordt, stuur dan een e-mail naar *Afdeling Veiligheid en Milieu@Lumc.nl* om deze aan de centrale databank toe te voegen."
             )
-        if b['is_cmr']:
-            st.error(
-                "🚨 **OFFICIELE CMR-STOF / OFFICIAL CMR SUBSTANCE (Wettelijke vervangingsverplichting / Legal substitution obligation)**"
+        if is_cmr_definitief:
+            cmr_bronnen_nl = []
+            cmr_bronnen_en = []
+            if b.get('sofos_is_cmr'):
+                cmr_bronnen_nl.append("SOFOS")
+                cmr_bronnen_en.append("SOFOS")
+            if b.get('sds_is_cmr') or extraheer_cmr_codes(b.get('h_zinnen', '')):
+                cmr_bronnen_nl.append("MSDS / H-zinnen")
+                cmr_bronnen_en.append("MSDS / H-statements")
+            if is_szw_cmr:
+                cmr_bronnen_nl.append(formatteer_szw_cmr_bron(szw_match, engels=False))
+                cmr_bronnen_en.append(formatteer_szw_cmr_bron(szw_match, engels=True))
+
+            cmr_banner = (
+                "🚨 **OFFICIELE CMR-STOF / OFFICIAL CMR SUBSTANCE "
+                "(Wettelijke vervangingsverplichting / Legal substitution obligation)**"
             )
+            if cmr_bronnen_nl:
+                cmr_banner += (
+                    f"\n\n**Bron / Source:** {' | '.join(cmr_bronnen_nl)}"
+                    + (
+                        f" / {' | '.join(cmr_bronnen_en)}"
+                        if cmr_bronnen_en != cmr_bronnen_nl
+                        else ""
+                    )
+                )
+            st.error(cmr_banner)
 
         vlampunt_txt = (
             f" | **Vlampunt / Flash point:** {b['vlampunt_c']:g} °C"
@@ -286,7 +352,14 @@ def render_tab_sop(gekozen_stoffen, beoordelingen, supabase_client=None, msds_bi
         st.markdown(
             f"- **H-zinnen / H-statements:** {b['h_zinnen']} | **Dampdruk / Vapor pressure:** {b['damp']} hPa | **Concentratie / Concentration:** {b.get('concentratie', 100.0):g}%{vlampunt_txt} | **COSHH:** {coshh}"
         )
-        st.markdown(f"- **Handeling / Handling:** {b['h_val'][0]}, {b['v_val'][0]}")
+        st.markdown(
+            formatteer_handeling(
+                b.get('h_val'),
+                b.get('v_val'),
+                b.get('d_val'),
+                b.get('f_val'),
+            )
+        )
 
         score_tekst = (
             f"Berekende score: `{formatteer_blootstellingsscore(score_EM)}` | "
