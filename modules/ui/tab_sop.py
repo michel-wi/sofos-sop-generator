@@ -11,6 +11,18 @@ from modules.berekeningen import (
 )
 
 
+def formatteer_stop_strategie(sub: str, tech: str, org: str, pbm: str) -> str:
+    return "\n".join(
+        [
+            "**STOP-strategie / strategy:**",
+            f"- **Substitutie / Substitution:** *{sub}*",
+            f"- **Technisch / Technical:** *{tech}*",
+            f"- **Organisatorisch / Organizational:** *{org}*",
+            f"- **PBM / PPE:** *{pbm}*",
+        ]
+    )
+
+
 def render_tab_sop(gekozen_stoffen, beoordelingen):
     st.markdown("## Standard Operating Procedure (SOP)")
     st.markdown(f"**Document-ID:** SOP-{datetime.now().strftime('%Y-%m-%d')}")
@@ -87,9 +99,7 @@ def render_tab_sop(gekozen_stoffen, beoordelingen):
                 "of splits het mengsel in Tab 1 uit naar losse componenten."
             )
 
-        st.markdown(
-            f"**STOP-strategie / strategy:** Substitutie / Substitution: *{b['sub']}* | Technisch / Technical: *{b['tech']}* | Organisatorisch / Organizational: *{b['org']}* | PBM / PPE: *{b['pbm']}*"
-        )
+        st.markdown(formatteer_stop_strategie(b['sub'], b['tech'], b['org'], b['pbm']))
         afval_reden = b.get("afval_reden")
         if afval_reden:
             st.markdown(f"**Afvalverwerking / Waste Disposal:** ♻️ *{b['afval']}* — {afval_reden}")

@@ -29,6 +29,32 @@ from modules.msds_reader import (
 )
 
 
+STANDAARD_SUBSTITUTIE_CMR = (
+    "Essentieel voor onderzoek, alternatief niet mogelijk / "
+    "Essential for research, alternative not possible."
+)
+STANDAARD_SUBSTITUTIE_NIET_CMR = "NVT / NA"
+DAMPDRUK_HELP_VAST = (
+    "Vaste stof: de blootstellingsberekening gebruikt de stoffigheidsfactor "
+    "(Ei = 0,01) in plaats van de dampdruk."
+)
+DAMPDRUK_HELP_VLOEISTOF = (
+    "Vul de dampdruk in volgens SDS rubriek 9 of GESTIS. "
+    "(Fill in vapor pressure from SDS section 9)."
+)
+
+
+def bepaal_standaard_substitutie(is_cmr: bool) -> str:
+    return STANDAARD_SUBSTITUTIE_CMR if is_cmr else STANDAARD_SUBSTITUTIE_NIET_CMR
+
+
+def werk_substitutie_bij_na_sds(huidige_waarde: str | None, is_cmr: bool) -> str:
+    waarde = "" if huidige_waarde is None else str(huidige_waarde)
+    if is_cmr and waarde.strip() in ("", STANDAARD_SUBSTITUTIE_NIET_CMR):
+        return STANDAARD_SUBSTITUTIE_CMR
+    return waarde
+
+
 def _format_behouden_sofos_tekst(merge_info: dict) -> str:
     delen = []
     if merge_info.get("alleen_in_sofos_h_zinnen"):
@@ -190,6 +216,15 @@ def render_tab_invoer(gekozen_stoffen, df_stoffen, supabase_client=None):
                 )
             if "afval" not in handmatig_aangepast or pending:
                 st.session_state[f"afval_{stof}"] = voorgestelde_afval_prefill
+
+        sub_key = f"sub_{stof}"
+        if sub_key not in st.session_state:
+            st.session_state[sub_key] = bepaal_standaard_substitutie(effectieve_is_cmr)
+        elif pending or bib_nieuw_toegepast:
+            st.session_state[sub_key] = werk_substitutie_bij_na_sds(
+                st.session_state.get(sub_key),
+                effectieve_is_cmr,
+            )
 
         st.markdown(f"### ⚙️ {display_naam}")
         if is_handmatig:
@@ -457,10 +492,11 @@ def render_tab_invoer(gekozen_stoffen, df_stoffen, supabase_client=None):
                 on_change=_markeer_handmatig_aangepast,
                 args=(stof, "vast"),
             )
-            st.caption("Vul de dampdruk in volgens SDS rubriek 9 of GESTIS. (Fill in vapor pressure from SDS section 9).")
+            st.caption(DAMPDRUK_HELP_VAST if is_vast else DAMPDRUK_HELP_VLOEISTOF)
             dampspanning = st.number_input(
                 "Dampdruk / Vapor pressure (hPa)",
                 min_value=0.0,
+                disabled=is_vast,
                 key=f"damp_{stof}",
                 on_change=_markeer_handmatig_aangepast,
                 args=(stof, "damp"),
@@ -553,8 +589,7 @@ def render_tab_invoer(gekozen_stoffen, df_stoffen, supabase_client=None):
 
         substitutie = st.text_input(
             "Substitutie motivatie (Verplicht bij CMR) / Substitution motivation (Mandatory for CMR):",
-            value="Essentieel voor onderzoek, alternatief niet mogelijk / Essential for research, alternative not possible.",
-            key=f"sub_{stof}",
+            key=sub_key,
         )
         technisch = st.text_input(
             "Technisch / Technical:",
