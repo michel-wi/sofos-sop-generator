@@ -14,7 +14,7 @@ from modules.berekeningen import (
     formatteer_szw_cmr_bron,
     heeft_ontbrekende_dampdruk_waarschuwing,
 )
-from modules.database import formatteer_stof_weergavenaam, laad_szw_cmr_lijst
+from modules.database import formatteer_stof_weergavenaam, laad_szw_cmr_lijst, schoon_stofnaam
 from modules.msds_bibliotheek import (
     bouw_mengsel_regex,
     is_geldig_cas,
@@ -23,6 +23,7 @@ from modules.msds_bibliotheek import (
     parse_synoniemen,
     strip_merk_prefix,
 )
+from modules.nlp import extraheer_engelse_zoektermen
 
 
 def _bouw_term_patroon(term: str, flexibel_mengsel: bool = False) -> re.Pattern | None:
@@ -36,11 +37,44 @@ def _bouw_term_patroon(term: str, flexibel_mengsel: bool = False) -> re.Pattern 
     return re.compile(r"(?<!\w)" + re.escape(schoon) + r"(?!\w)", re.IGNORECASE)
 
 
+def _verzamel_engelse_namen_voor_stoffen(
+    gekozen_stoffen: list[str],
+    beoordelingen: dict | None = None,
+    df_stoffen=None,
+) -> dict[str, list[str]]:
+    """Haalt per gekozen stof (SORTEERNAAM NL) alle opgeschoonde SORTEERNAAM EN-waarden op."""
+    per_stof: dict[str, list[str]] = {s: [] for s in gekozen_stoffen}
+    gekozen_set = set(gekozen_stoffen)
+
+    if (
+        df_stoffen is not None
+        and not getattr(df_stoffen, "empty", True)
+        and "SORTEERNAAM NL" in df_stoffen.columns
+        and "SORTEERNAAM EN" in df_stoffen.columns
+    ):
+        for _, row in df_stoffen.iterrows():
+            nl_naam = schoon_stofnaam(row.get("SORTEERNAAM NL", ""))
+            if nl_naam not in gekozen_set:
+                continue
+            en_naam = schoon_stofnaam(row.get("SORTEERNAAM EN", ""))
+            if en_naam and en_naam not in per_stof[nl_naam]:
+                per_stof[nl_naam].append(en_naam)
+
+    for stof in gekozen_stoffen:
+        b = (beoordelingen or {}).get(stof) or {}
+        en_uit_beoordeling = schoon_stofnaam(b.get("sorteernaam_en", ""))
+        if en_uit_beoordeling and en_uit_beoordeling not in per_stof[stof]:
+            per_stof[stof].append(en_uit_beoordeling)
+
+    return per_stof
+
+
 def _verzamel_annotatie_regels(
     gekozen_stoffen: list[str],
     beoordelingen: dict,
     protocol_sds_synoniemen: dict | None = None,
     msds_bibliotheek: dict | None = None,
+    df_stoffen=None,
 ) -> list[dict]:
     gekozen_lijst = list(gekozen_stoffen or [])
     gekozen_set = set(gekozen_lijst)
@@ -58,7 +92,7 @@ def _verzamel_annotatie_regels(
         schoon = str(term or "").strip()
         if not schoon:
             return
-        if kind == "synoniem" and len(schoon) < 3:
+        if kind in ("synoniem", "en") and len(schoon) < 3:
             return
         dedup_sleutel = (
             normaliseer_mengsel_zoekterm(schoon) if flexibel_mengsel else schoon.lower()
@@ -75,7 +109,7 @@ def _verzamel_annotatie_regels(
                 "kind": kind,
                 "label": label,
                 "regex": regex,
-                "prioriteit": 0 if kind == "exact" else 1,
+                "prioriteit": 0 if kind in ("exact", "en") else 1,
             }
         )
 
@@ -85,6 +119,17 @@ def _verzamel_annotatie_regels(
         display_naam = str(b.get("display_naam") or stof).strip()
         heeft_scheiders = any(ch in stof for ch in ("/", ":", "-", "–", "—"))
         _voeg_regel_toe(stof, "exact", display_naam, flexibel_mengsel=heeft_scheiders)
+
+    # 1b) SORTEERNAAM EN + veilige Engelse basisnamen (hergebruikt modules.nlp.extraheer_engelse_zoektermen)
+    engelse_namen_per_stof = _verzamel_engelse_namen_voor_stoffen(
+        gekozen_lijst,
+        beoordelingen=beoordelingen,
+        df_stoffen=df_stoffen,
+    )
+    for stof in gekozen_lijst:
+        for naam_en in engelse_namen_per_stof.get(stof, []):
+            for en_term in extraheer_engelse_zoektermen(naam_en):
+                _voeg_regel_toe(en_term, "en", en_term, flexibel_mengsel=False)
 
     # 2) Sessie-koppelingen vanuit Tab 1 SDS-controlescherm (geheel mengsel, uitgesplitst mengsel, zuivere stof)
     for entry in (protocol_sds_synoniemen or {}).values():
@@ -179,11 +224,12 @@ def annoteer_werkprotocol(
     beoordelingen: dict,
     protocol_sds_synoniemen: dict | None = None,
     msds_bibliotheek: dict | None = None,
+    df_stoffen=None,
 ) -> str:
     """
-    Markeert alle gekozen stoffen, handmatige synoniemen én SDS-synoniemen in één
-    gecombineerde regex-pass (langste term eerst), zodat geneste/dubbele markeringen
-    binnen haakjes uitgesloten zijn.
+    Markeert alle gekozen stoffen (NL + EN + veilige EN-basisnamen), handmatige
+    synoniemen én SDS-synoniemen in één gecombineerde regex-pass (langste term eerst),
+    zodat geneste/dubbele markeringen binnen haakjes uitgesloten zijn.
     """
     if not protocol_tekst:
         return ""
@@ -193,6 +239,7 @@ def annoteer_werkprotocol(
         beoordelingen,
         protocol_sds_synoniemen=protocol_sds_synoniemen,
         msds_bibliotheek=msds_bibliotheek,
+        df_stoffen=df_stoffen,
     )
     if not regels:
         return protocol_tekst
@@ -208,6 +255,8 @@ def annoteer_werkprotocol(
             if regel["regex"].fullmatch(gevonden):
                 if regel["kind"] == "exact":
                     return f"**🧪 {regel['label']}**"
+                if regel["kind"] == "en":
+                    return f"**🧪 {gevonden}**"
                 doel_label = regel["label"]
                 if gevonden.strip().lower() == doel_label.strip().lower():
                     return f"**🧪 {gevonden}**"
@@ -264,7 +313,14 @@ def _bepaal_sop_display_naam(stof: str, beoordeling: dict | None) -> str:
     return formatteer_stof_weergavenaam(stof, naam_en) or display or stof
 
 
-def render_tab_sop(gekozen_stoffen, beoordelingen, supabase_client=None, msds_bibliotheek=None, szw_index=None):
+def render_tab_sop(
+    gekozen_stoffen,
+    beoordelingen,
+    supabase_client=None,
+    msds_bibliotheek=None,
+    szw_index=None,
+    df_stoffen=None,
+):
     if msds_bibliotheek is None and supabase_client is not None:
         msds_bibliotheek = laad_msds_bibliotheek(supabase_client)
     if szw_index is None and supabase_client is not None:
@@ -281,6 +337,7 @@ def render_tab_sop(gekozen_stoffen, beoordelingen, supabase_client=None, msds_bi
             beoordelingen,
             protocol_sds_synoniemen=st.session_state.get('protocol_sds_synoniemen'),
             msds_bibliotheek=msds_bibliotheek,
+            df_stoffen=df_stoffen,
         )
         st.markdown(protocol_geannoteerd)
     else:

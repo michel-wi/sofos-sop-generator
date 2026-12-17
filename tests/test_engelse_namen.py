@@ -13,7 +13,7 @@ from modules.database import (
 from modules.msds_reader import koppel_component_aan_database
 from modules.nlp import extraheer_engelse_zoektermen, vind_stoffen_in_tekst
 from modules.ui.tab_protocol import _format_kandidaat_label
-from modules.ui.tab_sop import _bepaal_sop_display_naam
+from modules.ui.tab_sop import _bepaal_sop_display_naam, annoteer_werkprotocol
 
 
 def _maak_test_df() -> pd.DataFrame:
@@ -370,6 +370,117 @@ class TestSdsKoppelingEngelseNamen(unittest.TestCase):
             _format_kandidaat_label({"sorteernaam": "Kit X", "sorteernaam_en": "", "is_mengsel": True}),
             "Kit X [mengsel]",
         )
+
+
+class TestAnnoteerWerkprotocolEngelseNamen(unittest.TestCase):
+    def test_engels_protocol_met_slash_en_hoofdletters_zonder_geneste_markering(self):
+        df = pd.concat(
+            [
+                _maak_test_df(),
+                pd.DataFrame(
+                    [
+                        {
+                            "SORTEERNAAM NL": "acetonitril",
+                            "SORTEERNAAM EN": "acetonitrile",
+                            "CAS-NUMMER": "75-05-8",
+                            "H-ZINNEN (TEKST)": "H225, H302, H312, H319, H332",
+                            "CMR": "Uitgevinkt",
+                            "IS MENGSEL": "Uitgevinkt",
+                        }
+                    ]
+                ),
+            ],
+            ignore_index=True,
+        )
+        protocol = (
+            "Extract with ethanol/formic acid. Add 70% Formic acid and 100% acetonitrile."
+        )
+        gekozen = ["ethanol", "mierezuur", "acetonitril"]
+        beoordelingen = {
+            "ethanol": {"display_naam": "ethanol", "cas": "64-17-5"},
+            "mierezuur": {"display_naam": "mierezuur / formic acid", "cas": "64-18-6"},
+            "acetonitril": {"display_naam": "acetonitril / acetonitrile", "cas": "75-05-8"},
+        }
+
+        resultaat = annoteer_werkprotocol(
+            protocol,
+            gekozen,
+            beoordelingen,
+            df_stoffen=df,
+        )
+
+        self.assertEqual(
+            resultaat,
+            "Extract with **🧪 ethanol**/**🧪 formic acid**. "
+            "Add 70% **🧪 Formic acid** and 100% **🧪 acetonitrile**.",
+        )
+        self.assertEqual(resultaat.count("🧪"), 4)
+        self.assertNotIn("(", resultaat)
+
+    def test_engelse_basisnamen_acetic_acid_en_sulfuric_acid_worden_gemarkeerd(self):
+        df = _maak_test_df()
+        protocol = "Acidify sample with acetic acid and dilute sulfuric acid. Ignore - and –."
+        gekozen = ["azijnzuur", "zwavelzuur", "leeg_en_placeholder"]
+        beoordelingen = {
+            "azijnzuur": {"display_naam": "azijnzuur / acetic acid glacial", "cas": "64-19-7"},
+            "zwavelzuur": {"display_naam": "zwavelzuur / sulfuric acid with >51% acid", "cas": "7664-93-9"},
+            "leeg_en_placeholder": {"display_naam": "leeg_en_placeholder", "cas": "123-45-6"},
+        }
+
+        resultaat = annoteer_werkprotocol(
+            protocol,
+            gekozen,
+            beoordelingen,
+            df_stoffen=df,
+        )
+
+        self.assertEqual(
+            resultaat,
+            "Acidify sample with **🧪 acetic acid** and dilute **🧪 sulfuric acid**. Ignore - and –.",
+        )
+
+    def test_bestaande_sds_en_handmatige_synoniemen_blijven_intact_met_df_stoffen(self):
+        df = _maak_test_df()
+        protocol = "Wash pellet with 70% EtOH, extract with SEVAG, then add chloroform and custom_ab."
+        gekozen = ["ethanol", "TRICHLOORMETHAAN", "custom_ab"]
+        beoordelingen = {
+            "ethanol": {"display_naam": "ethanol", "cas": "64-17-5"},
+            "TRICHLOORMETHAAN": {"display_naam": "TRICHLOORMETHAAN / chloroform", "cas": "67-66-3"},
+            "custom_ab": {"display_naam": "custom_ab (originele naam)", "cas": "Onbekend"},
+        }
+        sessie_syns = {
+            "mengsel:sevag": {
+                "modus": "uitgesplitst",
+                "productnaam": "SEVAG",
+                "synoniemen": ["SEVAG"],
+                "doel_stoffen": ["TRICHLOORMETHAAN"],
+            }
+        }
+        bibliotheek = {
+            "zuivere_stoffen": {
+                "64-17-5": {
+                    "cas_nummer": "64-17-5",
+                    "productnaam": "Ethanol",
+                    "synoniemen": "EtOH, Et",
+                }
+            },
+            "mengsels": {},
+        }
+
+        resultaat = annoteer_werkprotocol(
+            protocol,
+            gekozen,
+            beoordelingen,
+            protocol_sds_synoniemen=sessie_syns,
+            msds_bibliotheek=bibliotheek,
+            df_stoffen=df,
+        )
+
+        self.assertIn("**🧪 EtOH (ethanol)**", resultaat)
+        self.assertIn("**🧪 SEVAG (TRICHLOORMETHAAN)**", resultaat)
+        self.assertIn("**🧪 chloroform**", resultaat)
+        self.assertIn("**🧪 custom_ab (originele naam)**", resultaat)
+        self.assertEqual(resultaat.count("🧪"), 4)
 
 
 if __name__ == "__main__":

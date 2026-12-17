@@ -72,4 +72,5 @@ with tab3:
         beoordelingen,
         supabase_client=supabase_client,
         szw_index=szw_index,
+        df_stoffen=df_stoffen,
     )
