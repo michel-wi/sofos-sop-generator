@@ -185,9 +185,20 @@ def maak_leeswijzer_html() -> str:
     page-break-before: always;
     break-before: page;
     margin-top: 0;
+    margin-bottom: 0 !important;
+    padding-bottom: 0 !important;
+    page-break-after: avoid !important;
+    break-after: avoid !important;
     font-size: 10pt;
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
+  }
+  .sop-leeswijzer > :last-child,
+  .sop-leeswijzer > :last-child > :last-child {
+    margin-bottom: 0 !important;
+    padding-bottom: 0 !important;
+    page-break-after: avoid !important;
+    break-after: avoid !important;
   }
   .sop-lw-tabel,
   .sop-lw-kader,

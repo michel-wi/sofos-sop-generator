@@ -330,13 +330,34 @@ def render_tab_sop(
     st.markdown(
         """<style>
 @media print {
-    [data-testid="stCheckbox"],
+    html,
+    body,
+    .stApp,
+    [data-testid="stAppViewContainer"],
+    [data-testid="stMain"],
+    [data-testid="stMainBlockContainer"],
+    .block-container {
+        height: auto !important;
+        min-height: 0 !important;
+        padding-bottom: 0 !important;
+        margin-bottom: 0 !important;
+        overflow: visible !important;
+    }
+    header,
+    footer,
     [data-testid="stHeader"],
     [data-testid="stToolbar"],
     [data-testid="stDecoration"],
+    [data-testid="stStatusWidget"],
+    [data-testid="stBottom"],
+    [data-testid="stCheckbox"],
     [data-testid="stTabs"] [role="tablist"],
-    .sop-niet-printen {
+    .sop-niet-printen,
+    [data-testid="stElementContainer"]:has(.sop-niet-printen),
+    .element-container:has(.sop-niet-printen) {
         display: none !important;
+        margin: 0 !important;
+        padding: 0 !important;
     }
 }
 </style>""",
@@ -482,13 +503,15 @@ def render_tab_sop(
     st.markdown(spill_bilingual)
     if toon_leeswijzer:
         st.markdown(maak_leeswijzer_html(), unsafe_allow_html=True)
-    st.divider()
     st.markdown(
-        '<div class="sop-niet-printen" style="color: #6B7280; font-size: 0.875rem;">'
+        '<div class="sop-niet-printen">'
+        '<hr style="border: none; border-top: 1px solid rgba(49, 51, 63, 0.2); margin: 1.5rem 0 0.75rem 0;" />'
+        '<div style="color: #6B7280; font-size: 0.875rem;">'
         "Druk op Ctrl+P of Cmd+P in je browser om dit complete SOP document als PDF op te slaan. "
         "Sluit dit tabblad zodra de PDF is opgeslagen. / "
         "Press Ctrl+P or Cmd+P in your browser to save this complete SOP document as a PDF. "
         "Close this tab once the PDF is saved."
+        "</div>"
         "</div>",
         unsafe_allow_html=True,
     )

@@ -94,12 +94,18 @@ class TestSopLeeswijzer(unittest.TestCase):
         self.assertIn("H361", html)
         self.assertIn("H360", html)
 
-        # Print-CSS voor kleurbehoud en nette pagina-overgangen
+        # Print-CSS voor kleurbehoud, nette pagina-overgangen en geen lege laatste pagina
         self.assertIn("print-color-adjust: exact", html)
         self.assertIn("-webkit-print-color-adjust: exact", html)
         self.assertIn("page-break-before: always", html)
         self.assertIn("break-before: page", html)
         self.assertIn("break-inside: avoid", html)
+        self.assertIn("padding-bottom: 0 !important", html)
+        self.assertIn("margin-bottom: 0 !important", html)
+        self.assertIn("break-after: avoid !important", html)
+        self.assertIn("page-break-after: avoid !important", html)
+        self.assertNotIn("page-break-after: always", html)
+        self.assertNotIn("break-after: page", html)
 
     def test_tab_sop_heeft_optioneel_vinkje_en_print_verbergregel(self):
         tab_sop_pad = Path(__file__).resolve().parent.parent / "modules" / "ui" / "tab_sop.py"
@@ -112,6 +118,13 @@ class TestSopLeeswijzer(unittest.TestCase):
             bron,
         )
         self.assertIn('[data-testid="stCheckbox"]', bron)
+        self.assertIn('[data-testid="stMainBlockContainer"]', bron)
+        self.assertIn('[data-testid="stStatusWidget"]', bron)
+        self.assertIn('[data-testid="stBottom"]', bron)
+        self.assertIn("padding-bottom: 0 !important", bron)
+        self.assertIn("min-height: 0 !important", bron)
+        self.assertIn("sop-niet-printen", bron)
+        self.assertNotIn("page-break-after: always", bron)
         self.assertIn("maak_leeswijzer_html()", bron)
 
 
