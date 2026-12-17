@@ -24,6 +24,7 @@ from modules.msds_bibliotheek import (
     strip_merk_prefix,
 )
 from modules.nlp import extraheer_engelse_zoektermen
+from modules.ui.sop_leeswijzer import maak_leeswijzer_html
 
 
 def _bouw_term_patroon(term: str, flexibel_mengsel: bool = False) -> re.Pattern | None:
@@ -326,6 +327,28 @@ def render_tab_sop(
     if szw_index is None and supabase_client is not None:
         szw_index = laad_szw_cmr_lijst(supabase_client)
 
+    st.markdown(
+        """<style>
+@media print {
+    [data-testid="stCheckbox"],
+    [data-testid="stHeader"],
+    [data-testid="stToolbar"],
+    [data-testid="stDecoration"],
+    [data-testid="stTabs"] [role="tablist"],
+    .sop-niet-printen {
+        display: none !important;
+    }
+}
+</style>""",
+        unsafe_allow_html=True,
+    )
+
+    toon_leeswijzer = st.checkbox(
+        "Voeg leeswijzer risicobeoordeling toe aan SOP / Include risk assessment guide in SOP",
+        value=False,
+        key="sop_toon_leeswijzer",
+    )
+
     st.markdown("## Standard Operating Procedure (SOP)")
     st.markdown(f"**Document-ID:** SOP-{datetime.now().strftime('%Y-%m-%d')}")
     st.markdown("---")
@@ -457,10 +480,15 @@ def render_tab_sop(
     spill_bilingual = """- **Kleine spill / Small spill (< 50 ml):** Ruim direct op met absorptiematerialen (spill kit). Gooi afval in chemische afvalbak. / Clean up immediately using absorption materials (spill kit). Dispose of waste in chemical waste bin.
 - **Grote spill / Large spill (> 250 ml vluchtige stoffen / volatile substances):** Ruim dit niet zelf op zonder adembescherming. Ontruim het lab, sluit deuren, waarschuw BHV. / Do not clean this up yourself without respiratory protection. Evacuate the lab, close doors, alert emergency response (BHV)."""
     st.markdown(spill_bilingual)
+    if toon_leeswijzer:
+        st.markdown(maak_leeswijzer_html(), unsafe_allow_html=True)
     st.divider()
-    st.caption(
+    st.markdown(
+        '<div class="sop-niet-printen" style="color: #6B7280; font-size: 0.875rem;">'
         "Druk op Ctrl+P of Cmd+P in je browser om dit complete SOP document als PDF op te slaan. "
         "Sluit dit tabblad zodra de PDF is opgeslagen. / "
         "Press Ctrl+P or Cmd+P in your browser to save this complete SOP document as a PDF. "
         "Close this tab once the PDF is saved."
+        "</div>",
+        unsafe_allow_html=True,
     )
