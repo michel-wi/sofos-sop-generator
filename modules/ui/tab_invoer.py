@@ -89,6 +89,46 @@ def _format_bib_infobalk(bib_sds: dict) -> str:
     return f"📚 **Opgeslagen SDS gevonden{meta_txt}** — gegevens automatisch ingevuld"
 
 
+def vul_lege_sds_defaults_aan(
+    session_state: dict,
+    stof: str,
+    bib_sds: dict | None,
+    pending: dict | None = None,
+) -> bool:
+    """
+    Vangnet binnen dezelfde sessie: werkt lege/default widget-keys voor Dampdruk (0.0 / None)
+    en Vlampunt (None) bij zodra er tussentijds een opgeslagen SDS beschikbaar is, zonder ooit
+    een door de gebruiker handmatig ingevulde niet-default waarde (!= 0.0 / != None) te overschrijven.
+    """
+    if not bib_sds:
+        return False
+
+    gewijzigd = False
+
+    if bib_sds.get("dampspanning_hpa") is not None and (
+        not pending or pending.get("dampspanning_hpa") is None
+    ):
+        nieuwe_damp = float(max(0.0, bib_sds["dampspanning_hpa"]))
+        huidige_damp = session_state.get(f"damp_{stof}")
+        try:
+            is_leeg_of_nul = huidige_damp is None or float(huidige_damp) == 0.0
+        except (TypeError, ValueError):
+            is_leeg_of_nul = True
+        if is_leeg_of_nul and nieuwe_damp > 0.0:
+            session_state[f"damp_{stof}"] = nieuwe_damp
+            gewijzigd = True
+
+    if bib_sds.get("vlampunt_c") is not None and (
+        not pending or pending.get("vlampunt_c") is None
+    ):
+        huidig_vlampunt = session_state.get(f"vlampunt_{stof}")
+        if huidig_vlampunt is None:
+            session_state[f"vlampunt_{stof}"] = float(bib_sds["vlampunt_c"])
+            gewijzigd = True
+
+    return gewijzigd
+
+
 def render_tab_invoer(gekozen_stoffen, df_stoffen, supabase_client=None, szw_index=None):
     st.session_state.setdefault("sds_prefill_pending", {})
     st.session_state.setdefault("sds_sessie_overrides", {})
@@ -194,6 +234,10 @@ def render_tab_invoer(gekozen_stoffen, df_stoffen, supabase_client=None, szw_ind
                 st.session_state[f"sds_osha_flag_{stof}"] = True
 
             st.session_state["sds_bib_toegepast"][stof] = bib_sleutel
+            bib_nieuw_toegepast = True
+
+        # Klein vangnet voor tussentijds opgeslagen SDS in dezelfde sessie: vul lege defaults (0.0 / None) aan
+        if bib_sds and vul_lege_sds_defaults_aan(st.session_state, stof, bib_sds, pending=pending):
             bib_nieuw_toegepast = True
 
         override = st.session_state["sds_sessie_overrides"].get(stof)

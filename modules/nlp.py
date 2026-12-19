@@ -2,8 +2,10 @@ import re
 from typing import Optional
 
 import pandas as pd
-import PyPDF2
+from pypdf import PdfReader
 
+from modules.afval import schoon_cas_nummer
+from modules.berekeningen import check_cmr_status
 from modules.database import schoon_stofnaam
 from modules.msds_bibliotheek import (
     bouw_mengsel_regex,
@@ -13,7 +15,7 @@ from modules.msds_bibliotheek import (
     sorteer_mengsel_kandidaten,
     strip_merk_prefix,
 )
-from modules.msds_reader import koppel_component_aan_database
+from modules.msds_reader import koppel_component_aan_database, normaliseer_h_zinnen
 
 _ENGELSE_BASISNAAM_STOPWOORDEN: frozenset[str] = frozenset(
     {
@@ -140,18 +142,60 @@ def _heeft_gebalanceerde_haakjes(tekst: str) -> bool:
     )
 
 
-def extraheer_engelse_zoektermen(naam_en) -> list[str]:
+def _haal_h_zinnen_uit_rij(row) -> str:
+    if not hasattr(row, "get"):
+        return ""
+    h_val = row.get("H-ZINNEN (TEKST", None)
+    if h_val is None or (not isinstance(h_val, str) and pd.isna(h_val)) or str(h_val).strip() in ("", "Geen"):
+        h_val = row.get("H-ZINNEN (TEKST)", "")
+    if h_val is None or (not isinstance(h_val, str) and pd.isna(h_val)):
+        return ""
+    tekst = str(h_val).strip()
+    if tekst.lower() in {"", "geen", "nan", "none", "null", "-", "–", "—"}:
+        return ""
+    return tekst
+
+
+def _heeft_geldige_h_zinnen(h_zinnen_tekst: str) -> bool:
+    if not h_zinnen_tekst:
+        return False
+    return bool(normaliseer_h_zinnen(h_zinnen_tekst))
+
+
+def _mag_basisnaam_afleiden(row, cas_col: str = "CAS-NUMMER") -> bool:
+    """
+    Bepaalt of een verkorte basisnaam (vóór ',', ' with ' of ' glacial') mag worden afgeleid.
+    Voor non-chemische items zonder geldig CAS-nummer, zonder H-zinnen én zonder CMR-status
+    (zoals 'Glass beads, unwashed' met CAS '00-00-0') wordt géén verkorte basisnaam afgeleid.
+    """
+    if not hasattr(row, "get"):
+        return False
+    cas_val = row.get(cas_col, "")
+    if is_geldig_cas(cas_val):
+        return True
+    h_tekst = _haal_h_zinnen_uit_rij(row)
+    if _heeft_geldige_h_zinnen(h_tekst):
+        return True
+    if check_cmr_status(h_tekst, row.get("CMR", "")):
+        return True
+    return False
+
+
+def extraheer_engelse_zoektermen(naam_en, sta_basisnaam_toe: bool = True) -> list[str]:
     """
     Geeft de geldige Engelse zoektermen terug voor een `SORTEERNAAM EN`-waarde:
     1) De opgeschoonde volledige naam (indien > 2 tekens).
     2) Eventuele veilige basisnaam vóór `,`, ` with ` of een los achtervoegsel ` glacial`
-       (alleen indien >= 5 tekens, gebalanceerde haakjes en niet in de stopwoordenlijst).
+       (alleen indien `sta_basisnaam_toe=True`, >= 5 tekens, gebalanceerde haakjes en niet in de stopwoordenlijst).
     """
     schoon = schoon_stofnaam(naam_en)
     if len(schoon) <= 2:
         return []
 
     termen: list[str] = [schoon]
+    if not sta_basisnaam_toe:
+        return termen
+
     gezien_lower: set[str] = {schoon.lower()}
 
     kandidaten: list[str] = []
@@ -191,7 +235,12 @@ def extraheer_engelse_zoektermen(naam_en) -> list[str]:
 def extract_text_from_pdf(uploaded_file):
     text = ""
     try:
-        pdf_reader = PyPDF2.PdfReader(uploaded_file)
+        if hasattr(uploaded_file, "seek"):
+            try:
+                uploaded_file.seek(0)
+            except Exception:
+                pass
+        pdf_reader = PdfReader(uploaded_file)
         for page in pdf_reader.pages:
             page_text = page.extract_text()
             if page_text:
@@ -325,6 +374,7 @@ def vind_stoffen_in_tekst(
 
     if df_chemicalien is not None and not df_chemicalien.empty and "SORTEERNAAM NL" in df_chemicalien.columns:
         heeft_en_col = "SORTEERNAAM EN" in df_chemicalien.columns
+        cas_col = next((col for col in df_chemicalien.columns if "cas" in col.lower()), "CAS-NUMMER")
         for _, row in df_chemicalien.iterrows():
             nl_naam = schoon_stofnaam(row.get("SORTEERNAAM NL", ""))
             if not nl_naam:
@@ -334,7 +384,11 @@ def vind_stoffen_in_tekst(
                 if nl_naam.lower() == "aceton":
                     _voeg_zoekterm_toe("acetone", nl_naam)
             if heeft_en_col:
-                for en_term in extraheer_engelse_zoektermen(row.get("SORTEERNAAM EN", "")):
+                sta_basisnaam_toe = _mag_basisnaam_afleiden(row, cas_col=cas_col)
+                for en_term in extraheer_engelse_zoektermen(
+                    row.get("SORTEERNAAM EN", ""),
+                    sta_basisnaam_toe=sta_basisnaam_toe,
+                ):
                     _voeg_zoekterm_toe(en_term, nl_naam)
 
     for naam, data in (extra_handmatige_dict or {}).items():
@@ -346,7 +400,11 @@ def vind_stoffen_in_tekst(
             if nl_naam.lower() == "aceton":
                 _voeg_zoekterm_toe("acetone", nl_naam)
         if isinstance(data, dict):
-            for en_term in extraheer_engelse_zoektermen(data.get("SORTEERNAAM EN", "")):
+            sta_basisnaam_toe = _mag_basisnaam_afleiden(data)
+            for en_term in extraheer_engelse_zoektermen(
+                data.get("SORTEERNAAM EN", ""),
+                sta_basisnaam_toe=sta_basisnaam_toe,
+            ):
                 _voeg_zoekterm_toe(en_term, nl_naam)
 
     for term_lower, doel_nl in zoek_koppelingen:
@@ -384,7 +442,133 @@ def vind_stoffen_in_tekst(
         if db_match:
             gevonden_stoffen.append(db_match["sorteernaam"])
 
-    unieke_stoffen = list(dict.fromkeys(gevonden_stoffen))
+    unieke_stoffen = _ontdubbel_sofos_op_cas(
+        list(dict.fromkeys(gevonden_stoffen)),
+        df_chemicalien,
+        extra_handmatige_dict,
+    )
     if return_mengsels:
         return unieke_stoffen, herkende_mengsels
     return unieke_stoffen
+
+
+def _is_rij_handmatig(row) -> bool:
+    if not hasattr(row, "get"):
+        return False
+    val = row.get("is_handmatig", False)
+    if val is None or (not isinstance(val, bool) and pd.isna(val)):
+        return False
+    if isinstance(val, bool):
+        return val
+    return str(val).strip().lower() in {"true", "1", "ja", "yes"}
+
+
+def _is_rij_mengsel(row, mengsel_col: Optional[str]) -> bool:
+    if not mengsel_col or not hasattr(row, "get"):
+        return False
+    val = row.get(mengsel_col, None)
+    if val is None or (not isinstance(val, bool) and pd.isna(val)):
+        return False
+    if isinstance(val, bool):
+        return val
+    val_str = str(val).strip().lower()
+    return "aangevinkt" in val_str or val_str in {"true", "1", "ja", "yes"}
+
+
+def _score_sofos_rij_compleetheid(row, nl_naam: str, mengsel_col: Optional[str]) -> tuple:
+    """
+    Rangschikt SOFOS-rijen met hetzelfde geldige CAS-nummer (hoger is completer):
+    1) CMR = Aangevinkt (of CMR via H-zinnen)
+    2) Meeste unieke H-zinnen
+    3) Gevulde tweetalige NL/EN-naam (EN gevuld én verschillend van NL), daarna EN gevuld
+    4) Zuivere stof boven mengsel
+    5) Kortere naam als stabiele tie-breaker
+    """
+    h_tekst = _haal_h_zinnen_uit_rij(row)
+    aantal_h = len(normaliseer_h_zinnen(h_tekst))
+    is_cmr = 1 if check_cmr_status(h_tekst, row.get("CMR", "")) else 0
+    en_naam = schoon_stofnaam(row.get("SORTEERNAAM EN", ""))
+    heeft_tweetalig = 1 if (en_naam and en_naam.lower() != nl_naam.lower()) else 0
+    heeft_en = 1 if en_naam else 0
+    is_zuiver = 0 if _is_rij_mengsel(row, mengsel_col) else 1
+    return (is_cmr, aantal_h, heeft_tweetalig, heeft_en, is_zuiver, -len(nl_naam))
+
+
+def _ontdubbel_sofos_op_cas(
+    unieke_stoffen: list[str],
+    df_chemicalien: Optional[pd.DataFrame],
+    extra_handmatige_dict: dict,
+) -> list[str]:
+    """
+    Ontdubbelt gematchte SOFOS-rijen (`is_handmatig` == False) die exact hetzelfde geldige
+    CAS-nummer delen tot één (meest complete) SOFOS-rij. Handmatige stoffen uit
+    `handmatige_chemicalien` of `extra_handmatige_dict` blijven altijd onaangeroerd behouden.
+    """
+    if (
+        len(unieke_stoffen) <= 1
+        or df_chemicalien is None
+        or df_chemicalien.empty
+        or "SORTEERNAAM NL" not in df_chemicalien.columns
+    ):
+        return unieke_stoffen
+
+    cas_col = next((col for col in df_chemicalien.columns if "cas" in col.lower()), None)
+    if not cas_col:
+        return unieke_stoffen
+
+    mengsel_col = next(
+        (col for col in df_chemicalien.columns if col.strip().lower() == "is mengsel"),
+        None,
+    )
+    handmatige_namen = {
+        schoon_stofnaam(k) for k in (extra_handmatige_dict or {}).keys() if schoon_stofnaam(k)
+    }
+    gevonden_set = set(unieke_stoffen)
+
+    # Verzamel per gevonden SOFOS-stof de beste rij-metadata (alleen voor niet-handmatige rijen)
+    sofos_info: dict[str, tuple[str, tuple]] = {}
+    handmatig_in_df: set[str] = set()
+
+    for _, row in df_chemicalien.iterrows():
+        nl_naam = schoon_stofnaam(row.get("SORTEERNAAM NL", ""))
+        if nl_naam not in gevonden_set:
+            continue
+        if _is_rij_handmatig(row):
+            handmatig_in_df.add(nl_naam)
+            continue
+        cas_clean = schoon_cas_nummer(row.get(cas_col, ""))
+        if not is_geldig_cas(cas_clean):
+            continue
+        score = _score_sofos_rij_compleetheid(row, nl_naam, mengsel_col)
+        bestaande = sofos_info.get(nl_naam)
+        if bestaande is None or score > bestaande[1]:
+            sofos_info[nl_naam] = (cas_clean, score)
+
+    # Bepaal per geldig CAS-nummer de winnende SOFOS-stof
+    beste_per_cas: dict[str, tuple[str, tuple]] = {}
+    for stof in unieke_stoffen:
+        if stof in handmatige_namen or stof in handmatig_in_df:
+            continue
+        info = sofos_info.get(stof)
+        if info is None:
+            continue
+        cas_clean, score = info
+        huidige_winnaar = beste_per_cas.get(cas_clean)
+        if huidige_winnaar is None or score > huidige_winnaar[1]:
+            beste_per_cas[cas_clean] = (stof, score)
+
+    # Bouw resultaat met behoud van volgorde (winnaar op plek van eerste SOFOS-match voor dat CAS)
+    resultaat: list[str] = []
+    geplaatste_cas: set[str] = set()
+    for stof in unieke_stoffen:
+        if stof in handmatige_namen or stof in handmatig_in_df or stof not in sofos_info:
+            resultaat.append(stof)
+            continue
+        cas_clean, _ = sofos_info[stof]
+        if cas_clean in geplaatste_cas:
+            continue
+        winnaar_stof, _ = beste_per_cas[cas_clean]
+        geplaatste_cas.add(cas_clean)
+        resultaat.append(winnaar_stof)
+
+    return resultaat

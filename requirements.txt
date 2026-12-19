@@ -1,6 +1,6 @@
 streamlit
 pandas
 supabase
-PyPDF2
+pypdf
 google-genai
 pydantic
