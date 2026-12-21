@@ -727,6 +727,16 @@ def render_tab_invoer(gekozen_stoffen, df_stoffen, supabase_client=None, szw_ind
             value="Labjas, bril, handschoenen / Lab coat, goggles, gloves.",
             key=f"pbm_{stof}",
         )
+        extra_opmerkingen = st.text_area(
+            "Extra opmerkingen / Extra remarks:",
+            value="",
+            height=80,
+            placeholder=(
+                "Optioneel — bijv. opslaglocatie/vervoer (plofkast, karretje) of "
+                "bereidingsinstructie (bijv. verwarmen tot 65 °C bij kristalvorming)."
+            ),
+            key=f"extra_opm_{stof}",
+        )
 
         if componenten_lijst:
             voorgestelde_afval, afval_reden = bepaal_mengsel_afvalcategorie(
@@ -784,6 +794,7 @@ def render_tab_invoer(gekozen_stoffen, df_stoffen, supabase_client=None, szw_ind
             'tech': technisch,
             'org': organisatorisch,
             'pbm': pbm,
+            'extra_opmerkingen': extra_opmerkingen,
             'afval': afvalstroom,
             'afval_reden': afval_reden,
             'is_handmatig': is_handmatig,

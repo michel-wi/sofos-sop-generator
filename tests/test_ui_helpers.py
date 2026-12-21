@@ -8,6 +8,7 @@ from modules.ui.tab_invoer import (
 )
 from modules.ui.tab_sop import (
     annoteer_werkprotocol,
+    formatteer_extra_opmerkingen,
     formatteer_handeling,
     formatteer_stop_strategie,
 )
@@ -262,6 +263,44 @@ class TestAnnoteerWerkprotocol(unittest.TestCase):
         self.assertNotIn("lumc.nl", tab_sop_bron.lower())
         self.assertNotIn("afdeling veiligheid en milieu", tab_sop_bron.lower())
         self.assertNotIn("centrale databank", tab_sop_bron.lower())
+
+
+class TestExtraOpmerkingenSop(unittest.TestCase):
+    def test_lege_of_spaties_geeft_geen_extra_opmerkingen(self):
+        for waarde in (None, "", "   ", "\n\t  \n"):
+            resultaat = formatteer_extra_opmerkingen(waarde)
+            self.assertEqual(resultaat, "")
+            self.assertNotIn("Extra opmerkingen / Extra remarks", resultaat)
+
+    def test_ingevulde_en_meerregelige_opmerkingen_veilig_geformatteerd(self):
+        tekst = "Bewaren in plofkast (< 25 °C)\nVerwarmen tot 65 °C bij *kristalvorming* <script>alert(1)</script>"
+        resultaat = formatteer_extra_opmerkingen(tekst)
+
+        self.assertIn("<strong>Extra opmerkingen / Extra remarks:</strong>", resultaat)
+        self.assertIn("Bewaren in plofkast (&lt; 25 °C)<br>Verwarmen tot 65 °C bij *kristalvorming*", resultaat)
+        self.assertNotIn("<script>", resultaat)
+        self.assertIn("break-inside: avoid", resultaat)
+
+    def test_positie_tussen_pbm_en_afval_in_tab2_en_tab3(self):
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parent.parent
+        tab_invoer_bron = (root / "modules" / "ui" / "tab_invoer.py").read_text(encoding="utf-8")
+        tab_sop_bron = (root / "modules" / "ui" / "tab_sop.py").read_text(encoding="utf-8")
+
+        # Tab 2: Extra opmerkingen tussen PBM / PPE en Afvalcategorie
+        idx_pbm = tab_invoer_bron.index('"PBM / PPE:"')
+        idx_extra_invoer = tab_invoer_bron.index('"Extra opmerkingen / Extra remarks:"')
+        idx_afval_invoer = tab_invoer_bron.index('"Afvalcategorie / Waste category"')
+        self.assertLess(idx_pbm, idx_extra_invoer)
+        self.assertLess(idx_extra_invoer, idx_afval_invoer)
+
+        # Tab 3: Extra opmerkingen tussen STOP-strategie (PBM / PPE) en Afvalverwerking / Waste Disposal
+        idx_stop = tab_sop_bron.index("formatteer_stop_strategie(")
+        idx_extra_sop = tab_sop_bron.index("formatteer_extra_opmerkingen(b.get")
+        idx_afval_sop = tab_sop_bron.index("Afvalverwerking / Waste Disposal:")
+        self.assertLess(idx_stop, idx_extra_sop)
+        self.assertLess(idx_extra_sop, idx_afval_sop)
 
 
 if __name__ == "__main__":

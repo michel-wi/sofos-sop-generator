@@ -1,4 +1,5 @@
 from datetime import datetime
+import html
 import re
 import streamlit as st
 
@@ -306,6 +307,26 @@ def formatteer_stop_strategie(sub: str, tech: str, org: str, pbm: str) -> str:
     )
 
 
+def formatteer_extra_opmerkingen(extra_opmerkingen: str | None) -> str:
+    """
+    Formatteert het optionele veld `extra_opmerkingen` veilig als HTML voor Tab 3 (SOP).
+    Geeft een lege string terug als het veld leeg is of alleen witruimte/lege regels bevat.
+    """
+    if extra_opmerkingen is None:
+        return ""
+    schoon = str(extra_opmerkingen).replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not schoon:
+        return ""
+
+    regels_html = "<br>".join(html.escape(regel, quote=False) for regel in schoon.split("\n"))
+    return (
+        '<div style="margin: 0.25rem 0 0.65rem 0; break-inside: avoid; page-break-inside: avoid;">'
+        "<strong>Extra opmerkingen / Extra remarks:</strong> "
+        f"<em>{regels_html}</em>"
+        "</div>"
+    )
+
+
 def _bepaal_sop_display_naam(stof: str, beoordeling: dict | None) -> str:
     b = beoordeling or {}
     naam_en = b.get("sorteernaam_en", "")
@@ -502,6 +523,9 @@ def render_tab_sop(
             )
 
         st.markdown(formatteer_stop_strategie(b['sub'], b['tech'], b['org'], b['pbm']))
+        extra_opm_html = formatteer_extra_opmerkingen(b.get("extra_opmerkingen"))
+        if extra_opm_html:
+            st.markdown(extra_opm_html, unsafe_allow_html=True)
         afval_reden = b.get("afval_reden")
         if afval_reden:
             st.markdown(f"**Afvalverwerking / Waste Disposal:** ♻️ *{b['afval']}* — {afval_reden}")
