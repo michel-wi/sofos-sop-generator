@@ -514,16 +514,19 @@ def bepaal_mengsel_afvalcategorie(
             comp_naam = _schoon_tekst(comp.get("naam"))
             comp_cas = schoon_cas_nummer(comp.get("cas_nummer"))
             comp_h_raw = comp.get("h_zinnen")
-            comp_pct_raw = comp.get("concentratie_pct")
+            comp_pct_raw = comp.get("concentratie_max_pct", comp.get("concentratie_pct"))
+            comp_is_cmr_flag = bool(comp.get("is_cmr", False))
+            comp_zzs_raw = comp.get("is_zzs", False)
         else:
             comp_naam = _schoon_tekst(getattr(comp, "naam", ""))
             comp_cas = schoon_cas_nummer(getattr(comp, "cas_nummer", ""))
             comp_h_raw = getattr(comp, "h_zinnen", None)
-            comp_pct_raw = getattr(comp, "concentratie_pct", None)
+            comp_pct_raw = getattr(comp, "concentratie_max_pct", getattr(comp, "concentratie_pct", None))
+            comp_is_cmr_flag = bool(getattr(comp, "is_cmr", False))
+            comp_zzs_raw = getattr(comp, "is_zzs", False)
 
         comp_h_str = _h_zinnen_naar_tekst(comp_h_raw)
         comp_h_codes = extraheer_h_codes(comp_h_str)
-        alle_comp_h_codes |= comp_h_codes
 
         comp_pct: float | None = None
         if comp_pct_raw is not None and not (not isinstance(comp_pct_raw, (int, float)) and pd.isna(comp_pct_raw)):
@@ -537,6 +540,26 @@ def bepaal_mengsel_afvalcategorie(
             continue
 
         cat = bepaal_afvalcategorie(comp_naam, comp_h_str, comp_cas)
+
+        # Sporenzouten < 1.0% negeren, behalve Cat. 6, Cat. 5 (zware metalen) of CMR/ZZS >= 0.1%
+        if comp_pct is not None and comp_pct < 1.0:
+            heeft_cmr_h = any(
+                c.startswith(("H340", "H341", "H350", "H351", "H360", "H361", "H362"))
+                for c in comp_h_codes
+            )
+            if isinstance(comp_zzs_raw, bool):
+                comp_is_zzs = comp_zzs_raw
+            else:
+                zzs_str = str(comp_zzs_raw or "").strip().lower()
+                comp_is_zzs = "aangevinkt" in zzs_str or zzs_str in {"true", "1", "ja", "yes"}
+            is_uitzondering = (
+                cat in (CAT_6, CAT_5)
+                or ((comp_is_cmr_flag or heeft_cmr_h or comp_is_zzs) and comp_pct >= 0.1)
+            )
+            if not is_uitzondering:
+                continue
+
+        alle_comp_h_codes |= comp_h_codes
         label = f"{comp_naam} ({comp_cas})" if (comp_naam and is_geldig_cas(comp_cas)) else (comp_naam or comp_cas)
         component_resultaten.append(
             {

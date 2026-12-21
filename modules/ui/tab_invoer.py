@@ -12,7 +12,10 @@ from modules.afval import (
 from modules.berekeningen import (
     check_cmr_status,
     check_szw_cmr,
+    combineer_h_zinnen_unie,
     formatteer_szw_cmr_bron,
+    heeft_szw_cmr_boven_drempel,
+    verrijk_mengsel_h_zinnen_voor_geheel,
 )
 from modules.database import (
     formatteer_stof_weergavenaam,
@@ -191,11 +194,16 @@ def render_tab_invoer(gekozen_stoffen, df_stoffen, supabase_client=None, szw_ind
             if pending.get("dampspanning_hpa") is not None:
                 st.session_state[f"damp_{stof}"] = float(max(0.0, pending["dampspanning_hpa"]))
             if pending.get("concentratie_pct") is not None:
-                st.session_state[f"conc_{stof}"] = float(max(0.0, min(100.0, pending["concentratie_pct"])))
+                nieuwe_conc = float(max(0.0, min(100.0, pending["concentratie_pct"])))
+                if pending.get("behoud_hoogste_concentratie") and f"conc_{stof}" in st.session_state:
+                    bestaande_conc = float(st.session_state[f"conc_{stof}"])
+                    st.session_state[f"conc_{stof}"] = max(bestaande_conc, nieuwe_conc)
+                else:
+                    st.session_state[f"conc_{stof}"] = nieuwe_conc
             if "vlampunt_c" in pending:
                 if pending["vlampunt_c"] is not None:
                     st.session_state[f"vlampunt_{stof}"] = float(pending["vlampunt_c"])
-                else:
+                elif not pending.get("behoud_hoogste_concentratie"):
                     st.session_state.pop(f"vlampunt_{stof}", None)
             if pending.get("h_zinnen_afgeleid_uit_tekst") is not None:
                 st.session_state[f"sds_osha_flag_{stof}"] = bool(pending["h_zinnen_afgeleid_uit_tekst"])
@@ -252,17 +260,44 @@ def render_tab_invoer(gekozen_stoffen, df_stoffen, supabase_client=None, szw_ind
             or (bib_sds.get("componenten_json") if bib_sds and bib_sds.get("type_product") == "mengsel" else None)
             or []
         )
+
+        # Waarborg altijd de unie van SOFOS ∪ zuivere_stof-SDS ∪ component-H-zinnen (nooit strippen)
+        if bib_sds and bib_sds.get("type_product") == "zuivere_stof" and bib_sds.get("h_zinnen_sds"):
+            unie_h = combineer_h_zinnen_unie(h_zinnen_db, effectieve_h_zinnen, bib_sds.get("h_zinnen_sds"))
+            if unie_h:
+                effectieve_h_zinnen = ", ".join(unie_h)
+        elif componenten_lijst:
+            mengsel_pdf_pad = (
+                (stof_data.get("pdf_pad") if hasattr(stof_data, "get") else None)
+                or (bib_sds.get("pdf_pad") if bib_sds else None)
+            )
+            if not mengsel_pdf_pad:
+                vp_voor_verrijk = st.session_state.get(f"vlampunt_{stof}")
+                verrijkt_geheel_h = verrijk_mengsel_h_zinnen_voor_geheel(
+                    effectieve_h_zinnen,
+                    componenten_lijst,
+                    bibliotheek,
+                    pdf_pad=None,
+                    vlampunt_c=vp_voor_verrijk,
+                )
+                if verrijkt_geheel_h:
+                    effectieve_h_zinnen = ", ".join(verrijkt_geheel_h)
         extra_component_cas = [
             c.get("cas_nummer")
             for c in componenten_lijst
             if isinstance(c, dict) and c.get("cas_nummer")
         ]
-        szw_match = check_szw_cmr(
-            cas_clean,
-            stof,
-            szw_index,
-            extra_cas_nummers=extra_component_cas,
-        )
+        if componenten_lijst:
+            szw_match = heeft_szw_cmr_boven_drempel(componenten_lijst, szw_index, drempel_pct=0.1)
+            if not szw_match["is_szw_cmr"] and cas_clean:
+                szw_match = check_szw_cmr(cas_clean, stof, szw_index)
+        else:
+            szw_match = check_szw_cmr(
+                cas_clean,
+                stof,
+                szw_index,
+                extra_cas_nummers=extra_component_cas,
+            )
         sds_override_cmr = bool(override.get("is_cmr", False) if override else False)
         effectieve_is_cmr = check_cmr_status(
             effectieve_h_zinnen,
@@ -343,6 +378,15 @@ def render_tab_invoer(gekozen_stoffen, df_stoffen, supabase_client=None, szw_ind
                         mime="application/pdf",
                         key=f"tab2_bib_dl_pdf_{stof}",
                     )
+            elif not bib_sds.get("pdf_pad"):
+                st.caption("ℹ️ *Eigen labbuffer / recept — geen leveranciers-SDS.*")
+
+        conc_beveiliging_pct = (st.session_state.get("sds_concentratie_beveiliging_info") or {}).get(stof)
+        if conc_beveiliging_pct is not None:
+            st.info(
+                f"ℹ️ **Komt zowel los als uit mengsel voor** — hoogste concentratie ({float(conc_beveiliging_pct):g}%) "
+                "aangehouden; gebruik de strengste handeling/ventilatie en opgetelde tijdsduur."
+            )
 
         if st.session_state.pop(f"tab2_sds_applied_{stof}", False):
             st.success("SDS-waarden overgenomen in de huidige sessie (SOFOS-database blijft ongewijzigd).")
@@ -743,6 +787,7 @@ def render_tab_invoer(gekozen_stoffen, df_stoffen, supabase_client=None, szw_ind
             'afval': afvalstroom,
             'afval_reden': afval_reden,
             'is_handmatig': is_handmatig,
+            'is_mengsel': bool(componenten_lijst),
         }
 
     return beoordelingen

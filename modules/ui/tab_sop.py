@@ -9,6 +9,7 @@ from modules.berekeningen import (
     bereken_coshh_klasse,
     check_cmr_status,
     check_szw_cmr,
+    combineer_h_zinnen_unie,
     extraheer_cmr_codes,
     formatteer_blootstellingsscore,
     formatteer_szw_cmr_bron,
@@ -408,13 +409,25 @@ def render_tab_sop(
             b['f_val'][1],
             concentratie=b.get('concentratie', 100.0),
         )
-        coshh = bereken_coshh_klasse(b['h_zinnen'])
+        eff_h_zinnen = b.get('h_zinnen', 'Geen')
+        cas_clean_sop = schoon_cas_nummer(b.get('cas'))
+        if (
+            isinstance(msds_bibliotheek, dict)
+            and is_geldig_cas(cas_clean_sop)
+            and not b.get('is_mengsel')
+        ):
+            zuiver_sds = (msds_bibliotheek.get("zuivere_stoffen") or {}).get(cas_clean_sop)
+            if isinstance(zuiver_sds, dict) and zuiver_sds.get("h_zinnen_sds"):
+                unie_h_sop = combineer_h_zinnen_unie(eff_h_zinnen, zuiver_sds.get("h_zinnen_sds"))
+                if unie_h_sop:
+                    eff_h_zinnen = ", ".join(unie_h_sop)
+        coshh = bereken_coshh_klasse(eff_h_zinnen)
         szw_match = b.get('szw_cmr')
         if szw_match is None and szw_index is not None:
             szw_match = check_szw_cmr(b.get('cas'), stof, szw_index)
         is_szw_cmr = bool(szw_match and szw_match.get('is_szw_cmr'))
         is_cmr_definitief = check_cmr_status(
-            b.get('h_zinnen', ''),
+            eff_h_zinnen,
             b.get('is_cmr', False),
             is_cmr_sds=bool(b.get('sds_is_cmr', False)),
             is_szw_cmr=is_szw_cmr,
@@ -460,7 +473,7 @@ def render_tab_sop(
             else ""
         )
         st.markdown(
-            f"- **H-zinnen / H-statements:** {b['h_zinnen']} | **Dampdruk / Vapor pressure:** {b['damp']} hPa | **Concentratie / Concentration:** {b.get('concentratie', 100.0):g}%{vlampunt_txt} | **COSHH:** {coshh}"
+            f"- **H-zinnen / H-statements:** {eff_h_zinnen} | **Dampdruk / Vapor pressure:** {b['damp']} hPa | **Concentratie / Concentration:** {b.get('concentratie', 100.0):g}%{vlampunt_txt} | **COSHH:** {coshh}"
         )
         st.markdown(
             formatteer_handeling(

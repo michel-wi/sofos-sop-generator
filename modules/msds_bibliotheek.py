@@ -257,19 +257,27 @@ def _parse_componenten_json(waarde) -> list[dict]:
         if isinstance(item, SdsComponent):
             componenten.append(item.model_dump())
         elif isinstance(item, dict):
-            componenten.append(
-                {
-                    "naam": str(item.get("naam") or "").strip(),
-                    "cas_nummer": schoon_cas_nummer(item.get("cas_nummer")) or None,
-                    "concentratie_tekst": (
-                        str(item["concentratie_tekst"]).strip()
-                        if item.get("concentratie_tekst") is not None
-                        else None
-                    ),
-                    "concentratie_pct": float(item.get("concentratie_pct", 100.0)),
-                    "h_zinnen": normaliseer_h_zinnen(item.get("h_zinnen")),
-                }
-            )
+            pct_val = float(item.get("concentratie_max_pct", item.get("concentratie_pct", 100.0)))
+            comp_dict = {
+                "naam": str(item.get("naam") or "").strip(),
+                "cas_nummer": schoon_cas_nummer(item.get("cas_nummer")) or None,
+                "concentratie_tekst": (
+                    str(item["concentratie_tekst"]).strip()
+                    if item.get("concentratie_tekst") is not None
+                    else None
+                ),
+                "concentratie_pct": pct_val,
+                "h_zinnen": normaliseer_h_zinnen(item.get("h_zinnen")),
+            }
+            if "concentratie_max_pct" in item and item.get("concentratie_max_pct") is not None:
+                comp_dict["concentratie_max_pct"] = pct_val
+            if item.get("is_cmr") is not None:
+                comp_dict["is_cmr"] = bool(item.get("is_cmr"))
+            if item.get("is_zzs") is not None:
+                comp_dict["is_zzs"] = bool(item.get("is_zzs"))
+            if item.get("bron_mengsel"):
+                comp_dict["bron_mengsel"] = str(item.get("bron_mengsel")).strip()
+            componenten.append(comp_dict)
     return componenten
 
 
@@ -280,8 +288,11 @@ def sds_rij_naar_analyse_resultaat(rij: dict) -> SdsAnalyseResultaat:
             naam=str(c.get("naam") or "").strip(),
             cas_nummer=c.get("cas_nummer"),
             concentratie_tekst=c.get("concentratie_tekst"),
-            concentratie_pct=float(c.get("concentratie_pct", 100.0)),
+            concentratie_pct=float(c.get("concentratie_max_pct", c.get("concentratie_pct", 100.0))),
             h_zinnen=normaliseer_h_zinnen(c.get("h_zinnen")),
+            is_cmr=bool(c.get("is_cmr", False)),
+            is_zzs=bool(c.get("is_zzs", False)),
+            bron_mengsel=c.get("bron_mengsel"),
         )
         for c in _parse_componenten_json(rij.get("componenten_json"))
     ]

@@ -1,9 +1,19 @@
+import pandas as pd
 import streamlit as st
 
+from modules.afval import bepaal_mengsel_afvalcategorie, schoon_cas_nummer
 from modules.berekeningen import (
+    bereken_coshh_klasse,
+    bereken_mengsel_h_zinnen_met_drempels,
     check_cmr_status,
     check_szw_cmr,
+    combineer_h_zinnen_unie,
     formatteer_szw_cmr_bron,
+    heeft_szw_cmr_boven_drempel,
+    is_zzs_waarde,
+    verrijk_componenten_met_msds_h_zinnen,
+    verrijk_mengsel_h_zinnen_voor_geheel,
+    vouw_mengsel_componenten_uit,
 )
 from modules.database import laad_szw_cmr_lijst, sla_handmatige_stof_op
 from modules.msds_bibliotheek import (
@@ -46,6 +56,70 @@ def _verwijder_uit_pending_selectie(stofnaam: str):
     pending = st.session_state.setdefault("pending_selectie_stoffen", [])
     if stofnaam in pending:
         pending.remove(stofnaam)
+
+
+def bepaal_veilige_uitsplits_concentratie(
+    doel_naam: str,
+    mengsel_pct: float,
+    session_state: dict,
+) -> tuple[float, bool]:
+    """
+    Concentratie-beveiliging bij uitsplitsen: als `doel_naam` al in de huidige protocolselectie
+    staat (bijv. als losse stof op 100%), mag een lagere mengselconcentratie (bijv. 48%)
+    de hogere bestaande concentratie nooit naar beneden overschrijven.
+    Geeft `(veilige_concentratie_pct, is_hogere_bestaande_behouden)` terug.
+    """
+    mengsel_val = max(0.0, min(100.0, float(mengsel_pct)))
+    gekozen = set(session_state.get("gekozen_stoffen_select") or [])
+    pending_sel = set(session_state.get("pending_selectie_stoffen") or [])
+    pending_prefill = (session_state.get("sds_prefill_pending") or {}).get(doel_naam) or {}
+    conc_key = f"conc_{doel_naam}"
+
+    al_aanwezig = (
+        doel_naam in gekozen
+        or doel_naam in pending_sel
+        or conc_key in session_state
+        or "concentratie_pct" in pending_prefill
+    )
+    if not al_aanwezig:
+        return mengsel_val, False
+
+    if conc_key in session_state and session_state[conc_key] is not None:
+        bestaand = float(session_state[conc_key])
+    elif "concentratie_pct" in pending_prefill and pending_prefill["concentratie_pct"] is not None:
+        bestaand = float(pending_prefill["concentratie_pct"])
+    else:
+        bestaand = 100.0
+
+    bestaand = max(0.0, min(100.0, bestaand))
+    veilig = max(bestaand, mengsel_val)
+    return veilig, bestaand > mengsel_val
+
+
+def is_component_standaard_aangevinkt_bij_uitsplitsen(
+    comp_dict: dict,
+    actieve_component_namen: set[str],
+    is_szw_cmr: bool = False,
+) -> bool:
+    """
+    Bepaalt of een mengselcomponent standaard aangevinkt staat bij *uitsplitsen*:
+    - Standaard AAN bij >= 1 actieve H-zin boven CLP-drempel, of bij ZZS/CMR >= 0,1%.
+    - Standaard UIT wanneer alle H-zinnen onder de CLP-drempel vallen en geen CMR/ZZS >= 0,1%.
+    """
+    naam = str(comp_dict.get("naam") or "").strip()
+    pct_raw = comp_dict.get("concentratie_max_pct", comp_dict.get("concentratie_pct", 0.0))
+    try:
+        pct = float(pct_raw) if pct_raw is not None else 0.0
+    except (TypeError, ValueError):
+        pct = 0.0
+
+    if naam in actieve_component_namen:
+        return True
+    if is_zzs_waarde(comp_dict.get("is_zzs", False)) and pct >= 0.1:
+        return True
+    if (bool(comp_dict.get("is_cmr", False)) or bool(is_szw_cmr)) and pct >= 0.1:
+        return True
+    return False
 
 
 def _verzamel_sds_synoniemen(productnaam: str, synoniemen_tekst: str, bib_rij: dict | None = None, incl_productnaam: bool = True) -> list[str]:
@@ -342,8 +416,11 @@ def _render_sds_controlescherm(
                 st.session_state.pop(sleutel, None)
             st.rerun()
 
-    if bron == "bibliotheek" and bib_rij and bib_rij.get("pdf_pad"):
-        _render_opgeslagen_pdf_download(supabase_client, bib_rij, run_id)
+    if bron == "bibliotheek" and bib_rij:
+        if bib_rij.get("pdf_pad"):
+            _render_opgeslagen_pdf_download(supabase_client, bib_rij, run_id)
+        else:
+            st.info("ℹ️ **Eigen labbuffer / recept** — geen leveranciers-SDS.")
 
     h_zinnen_top = ", ".join(resultaat.h_zinnen) if resultaat.h_zinnen else "Geen"
     agg_label = "Vaste stof / Solid" if resultaat.is_vast else "Vloeistof / Liquid"
@@ -645,12 +722,9 @@ def _render_sds_controlescherm(
         return
 
     # Mengsel-controlescherm
-    szw_mengsel = check_szw_cmr(
-        resultaat.cas_nummer,
-        resultaat.productnaam,
-        szw_index,
-        extra_cas_nummers=[c.cas_nummer for c in (resultaat.componenten or []) if c.cas_nummer],
-    )
+    szw_mengsel = heeft_szw_cmr_boven_drempel(resultaat.componenten, szw_index, drempel_pct=0.1)
+    if not szw_mengsel["is_szw_cmr"] and resultaat.cas_nummer:
+        szw_mengsel = check_szw_cmr(resultaat.cas_nummer, resultaat.productnaam, szw_index)
     is_cmr_mengsel = check_cmr_status(resultaat.h_zinnen, "", is_szw_cmr=szw_mengsel["is_szw_cmr"])
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Product (Rubriek 1)", resultaat.productnaam)
@@ -671,24 +745,68 @@ def _render_sds_controlescherm(
     if not resultaat.componenten:
         st.warning("Geen afzonderlijke componenten gevonden in Rubriek 3. Je kunt het mengsel als één geheel opnemen.")
     else:
-        for idx, comp in enumerate(resultaat.componenten):
+        # Bepaal per component vooraf of gevaren boven CLP-drempel liggen (voor slim standaard aan-/uitvinken)
+        comp_dicts_preview = []
+        comp_db_matches = []
+        for comp in resultaat.componenten:
             db_match = koppel_component_aan_database(comp.cas_nummer, comp.naam, df_stoffen)
+            comp_db_matches.append(db_match)
+            sofos_zzs = False
+            if db_match and df_stoffen is not None and not df_stoffen.empty and "ZZS" in df_stoffen.columns:
+                zzs_rows = df_stoffen[df_stoffen["SORTEERNAAM NL"] == db_match["sorteernaam"]]
+                if not zzs_rows.empty:
+                    sofos_zzs = is_zzs_waarde(zzs_rows.iloc[0].get("ZZS", False))
+            comp_dicts_preview.append(
+                {
+                    "naam": comp.naam,
+                    "cas_nummer": comp.cas_nummer,
+                    "concentratie_max_pct": float(comp.concentratie_pct),
+                    "h_zinnen": comp.h_zinnen,
+                    "is_cmr": bool(comp.is_cmr or check_cmr_status(comp.h_zinnen, "")),
+                    "is_zzs": bool(comp.is_zzs or sofos_zzs),
+                    "bron_mengsel": comp.bron_mengsel,
+                }
+            )
+        comp_dicts_preview = verrijk_componenten_met_msds_h_zinnen(
+            comp_dicts_preview,
+            bibliotheek,
+        )
+        drempel_check_mix = bereken_mengsel_h_zinnen_met_drempels(
+            comp_dicts_preview,
+            vlampunt_c=resultaat.vlampunt_c,
+        )
+        actieve_comp_namen = drempel_check_mix["componenten_met_actieve_gevaren"]
+
+        for idx, comp in enumerate(resultaat.componenten):
+            db_match = comp_db_matches[idx]
+            comp_meta = comp_dicts_preview[idx]
             kandidaten = db_match.get("kandidaten", [db_match]) if db_match else []
-            comp_h_tekst = ", ".join(comp.h_zinnen) if comp.h_zinnen else "Geen"
+            comp_h_verrijkt = comp_meta.get("h_zinnen") or comp.h_zinnen
+            comp_h_tekst = ", ".join(comp_h_verrijkt) if comp_h_verrijkt else "Geen"
             szw_comp = check_szw_cmr(comp.cas_nummer, comp.naam, szw_index)
-            comp_cmr = check_cmr_status(comp.h_zinnen, "", is_szw_cmr=szw_comp["is_szw_cmr"])
+            comp_cmr = check_cmr_status(comp_h_verrijkt, "", is_szw_cmr=szw_comp["is_szw_cmr"])
+            standaard_aan = is_component_standaard_aangevinkt_bij_uitsplitsen(
+                comp_meta,
+                actieve_comp_namen,
+                is_szw_cmr=szw_comp["is_szw_cmr"],
+            )
 
             row_cols = st.columns([0.5, 2.0, 1.2, 2.1, 2.2])
             with row_cols[0]:
                 gekozen = st.checkbox(
                     "Selecteer",
-                    value=True,
+                    value=standaard_aan,
                     key=f"tab1_sds_comp_chk_{run_id}_{idx}",
                     label_visibility="collapsed",
                 )
             with row_cols[1]:
                 st.markdown(f"**{comp.naam}**")
-                st.caption(f"CAS: {comp.cas_nummer or 'Onbekend'} | Bereik: `{comp.concentratie_tekst or '-'}`")
+                bron_txt = f" | via `{comp.bron_mengsel}`" if comp.bron_mengsel else ""
+                st.caption(
+                    f"CAS: {comp.cas_nummer or 'Onbekend'} | Bereik: `{comp.concentratie_tekst or '-'}`{bron_txt}"
+                )
+                if not standaard_aan:
+                    st.caption("ℹ️ *Onder CLP-drempel (optioneel aan te vinken)*")
             with row_cols[2]:
                 pct = st.number_input(
                     "Reken-%",
@@ -822,7 +940,11 @@ def _render_sds_controlescherm(
                 "cas_nummer": comp.cas_nummer,
                 "concentratie_tekst": comp.concentratie_tekst,
                 "concentratie_pct": float(pct),
+                "concentratie_max_pct": float(pct),
                 "h_zinnen": normaliseer_h_zinnen(comp.h_zinnen),
+                "is_cmr": bool(comp.is_cmr or check_cmr_status(comp.h_zinnen, "")),
+                "is_zzs": bool(comp.is_zzs),
+                "bron_mengsel": comp.bron_mengsel,
             }
             for _gekozen, comp, pct, _db_match in component_keuzes
         ]
@@ -835,19 +957,50 @@ def _render_sds_controlescherm(
             key=f"tab1_sds_split_mix_{run_id}",
         ):
             toegevoegd = []
-            for gekozen, comp, pct, db_match in component_keuzes:
+            for idx_k, (gekozen, comp, pct, db_match) in enumerate(component_keuzes):
                 if not gekozen:
                     continue
+                verrijkte_comp_h = (
+                    comp_dicts_preview[idx_k].get("h_zinnen")
+                    if idx_k < len(comp_dicts_preview)
+                    else comp.h_zinnen
+                ) or []
                 if db_match:
                     doel_naam = db_match["sorteernaam"]
-                    merge_info = merge_sofos_met_sds(db_match["h_zinnen"], db_match["cmr"], comp.h_zinnen)
+                    bestaande_override = st.session_state["sds_sessie_overrides"].get(doel_naam)
+                    basis_h_voor_merge = (
+                        bestaande_override["h_zinnen_tekst"]
+                        if bestaande_override and bestaande_override.get("h_zinnen_tekst")
+                        else db_match["h_zinnen"]
+                    )
+                    basis_cmr_voor_merge = bool(
+                        check_cmr_status(db_match["h_zinnen"], db_match["cmr"])
+                        or (bestaande_override.get("is_cmr", False) if bestaande_override else False)
+                    )
+                    merge_vs_sofos = merge_sofos_met_sds(
+                        db_match["h_zinnen"],
+                        db_match["cmr"],
+                        verrijkte_comp_h,
+                    )
+                    merge_info = merge_sofos_met_sds(
+                        basis_h_voor_merge,
+                        basis_cmr_voor_merge,
+                        verrijkte_comp_h,
+                    )
+                    merge_info["alleen_in_sofos_h_zinnen"] = merge_vs_sofos["alleen_in_sofos_h_zinnen"]
+                    merge_info["cmr_alleen_in_sofos"] = merge_vs_sofos["cmr_alleen_in_sofos"]
+                    merge_info["heeft_sofos_behouden_melding"] = merge_vs_sofos["heeft_sofos_behouden_melding"]
                     st.session_state["sds_sessie_overrides"][doel_naam] = merge_info
                 else:
                     doel_naam = comp.naam.strip()
                     if not doel_naam:
                         continue
-                    h_tekst = ", ".join(comp.h_zinnen) if comp.h_zinnen else "Geen"
-                    cmr_str = "Aangevinkt" if check_cmr_status(comp.h_zinnen, "") else "Uitgevinkt"
+                    bestaande_handm = (st.session_state["handmatige_stoffen_data"].get(doel_naam) or {}).get(
+                        "H-ZINNEN (TEKST)", ""
+                    )
+                    gecomb_h = combineer_h_zinnen_unie(bestaande_handm, verrijkte_comp_h)
+                    h_tekst = ", ".join(gecomb_h) if gecomb_h else "Geen"
+                    cmr_str = "Aangevinkt" if check_cmr_status(gecomb_h, "") else "Uitgevinkt"
                     st.session_state["handmatige_stoffen_data"][doel_naam] = {
                         "CAS-NUMMER": comp.cas_nummer or "",
                         "H-ZINNEN (TEKST)": h_tekst,
@@ -865,14 +1018,26 @@ def _render_sds_controlescherm(
                             "",
                         )
 
+                veilige_conc, hogere_behouden = bepaal_veilige_uitsplits_concentratie(
+                    doel_naam,
+                    float(pct),
+                    st.session_state,
+                )
+                if hogere_behouden:
+                    st.session_state.setdefault("sds_concentratie_beveiliging_info", {})[doel_naam] = veilige_conc
+
                 _voeg_toe_aan_pending_selectie(doel_naam)
-                st.session_state["sds_prefill_pending"][doel_naam] = {
+                pending_entry = {
                     "is_vast": bool(resultaat.is_vast),
-                    "dampspanning_hpa": resultaat.dampspanning_hpa,
-                    "concentratie_pct": float(pct),
-                    "vlampunt_c": resultaat.vlampunt_c,
+                    "concentratie_pct": float(veilige_conc),
+                    "behoud_hoogste_concentratie": True,
                     "h_zinnen_afgeleid_uit_tekst": bool(resultaat.h_zinnen_afgeleid_uit_tekst),
                 }
+                if resultaat.dampspanning_hpa is not None:
+                    pending_entry["dampspanning_hpa"] = resultaat.dampspanning_hpa
+                if resultaat.vlampunt_c is not None:
+                    pending_entry["vlampunt_c"] = resultaat.vlampunt_c
+                st.session_state["sds_prefill_pending"][doel_naam] = pending_entry
                 toegevoegd.append(doel_naam)
 
             if toegevoegd:
@@ -914,9 +1079,17 @@ def _render_sds_controlescherm(
             key=f"tab1_sds_whole_mix_{run_id}",
         ):
             mengsel_naam = resultaat.productnaam.strip()
-            h_tekst = ", ".join(resultaat.h_zinnen) if resultaat.h_zinnen else "Geen"
-            cmr_str = "Aangevinkt" if check_cmr_status(resultaat.h_zinnen, "") else "Uitgevinkt"
             componenten_payload = _bouw_componenten_payload()
+            geheel_pdf_pad = (bib_rij or {}).get("pdf_pad")
+            geheel_h_lijst = verrijk_mengsel_h_zinnen_voor_geheel(
+                resultaat.h_zinnen,
+                componenten_payload,
+                bibliotheek,
+                pdf_pad=geheel_pdf_pad,
+                vlampunt_c=resultaat.vlampunt_c,
+            )
+            h_tekst = ", ".join(geheel_h_lijst) if geheel_h_lijst else "Geen"
+            cmr_str = "Aangevinkt" if check_cmr_status(geheel_h_lijst, "") else "Uitgevinkt"
 
             st.session_state["handmatige_stoffen_data"][mengsel_naam] = {
                 "CAS-NUMMER": resultaat.cas_nummer or "",
@@ -1241,4 +1414,380 @@ def render_tab_protocol(
                         )
                 st.rerun()
 
+    _render_eigen_buffer_samensteller(
+        df_stoffen,
+        supabase_client,
+        bibliotheek,
+        weergave_dict,
+        complete_stoffen_lijst,
+        szw_index=szw_index,
+    )
+
     return gekozen_stoffen
+
+
+def _haal_stof_metadata_voor_buffer(
+    stofnaam: str,
+    df_stoffen,
+    handmatige_stoffen_data: dict,
+    szw_index=None,
+) -> dict:
+    """Leest CAS, H-zinnen, CMR en ZZS voor een losse stof uit SOFOS of handmatige_stoffen_data."""
+    rij = None
+    if stofnaam in (handmatige_stoffen_data or {}):
+        rij = handmatige_stoffen_data[stofnaam]
+    elif df_stoffen is not None and not df_stoffen.empty and "SORTEERNAAM NL" in df_stoffen.columns:
+        matches = df_stoffen[df_stoffen["SORTEERNAAM NL"] == stofnaam]
+        if not matches.empty:
+            rij = matches.iloc[0]
+
+    if rij is None or not hasattr(rij, "get"):
+        return {
+            "naam": stofnaam,
+            "cas_nummer": None,
+            "h_zinnen": [],
+            "is_cmr": False,
+            "is_zzs": False,
+        }
+
+    cas_clean = schoon_cas_nummer(rij.get("CAS-NUMMER", ""))
+    h_raw = rij.get("H-ZINNEN (TEKST", None)
+    if h_raw is None or (not isinstance(h_raw, str) and pd.isna(h_raw)) or str(h_raw).strip() in ("", "Geen"):
+        h_raw = rij.get("H-ZINNEN (TEKST)", "")
+    h_lijst = normaliseer_h_zinnen(h_raw)
+    szw = check_szw_cmr(cas_clean, stofnaam, szw_index) if szw_index else {"is_szw_cmr": False}
+    is_cmr = check_cmr_status(h_lijst, rij.get("CMR", ""), is_szw_cmr=szw["is_szw_cmr"])
+    is_zzs = is_zzs_waarde(rij.get("ZZS", False))
+
+    return {
+        "naam": stofnaam,
+        "cas_nummer": cas_clean if is_geldig_cas(cas_clean) else None,
+        "h_zinnen": h_lijst,
+        "is_cmr": is_cmr,
+        "is_zzs": is_zzs,
+    }
+
+
+def _render_eigen_buffer_samensteller(
+    df_stoffen,
+    supabase_client,
+    bibliotheek: dict,
+    weergave_dict: dict,
+    complete_stoffen_lijst: list[str],
+    szw_index=None,
+):
+    with st.expander("🧪 Eigen buffer / mengsel samenstellen (zonder SDS-PDF)"):
+        st.caption(
+            "Stel een zelfgemaakte labbuffer of oplossing samen uit losse SOFOS-stoffen en/of eerder "
+            "opgeslagen mengsels (zoals GSS1). De app vouwt bronmengsels automatisch uit en past een "
+            "transparante CLP-drempelcheck toe."
+        )
+
+        buffer_feedback = st.session_state.pop("tab1_eigen_buffer_feedback", None)
+        if buffer_feedback:
+            st.success(buffer_feedback)
+
+        b_col1, b_col2 = st.columns(2)
+        with b_col1:
+            buffer_naam = st.text_input(
+                "Naam van de buffer / oplossing",
+                placeholder="bijv. GSS1, WB2, Binding buffer of Wash buffer 1",
+                key="eigen_buf_naam",
+            )
+            buffer_synoniemen = st.text_input(
+                "Optionele synoniemen (komma-gescheiden)",
+                placeholder="bijv. Guanidine thiocyanate buffer, WB1",
+                key="eigen_buf_synoniemen",
+            )
+        with b_col2:
+            agg_keuze = st.radio(
+                "Aggregatietoestand",
+                options=["Vloeistof", "Vast"],
+                horizontal=True,
+                key="eigen_buf_agg",
+            )
+            is_vast_buf = agg_keuze == "Vast"
+            d_col, v_col = st.columns(2)
+            with d_col:
+                damp_str = st.text_input(
+                    "Geschatte dampdruk (hPa, optioneel)",
+                    placeholder="bijv. 23.0",
+                    disabled=is_vast_buf,
+                    key="eigen_buf_damp",
+                )
+            with v_col:
+                vlampunt_str = st.text_input(
+                    "Vlampunt (°C, optioneel)",
+                    placeholder="bijv. 24.0 (nooit automatisch gekopieerd)",
+                    key="eigen_buf_vlampunt",
+                )
+
+        notitie_buf = st.text_input(
+            "Korte notitie / bereiding (optioneel)",
+            placeholder="bijv. pH 7,5 in water; mengvolgorde of mengwaarschuwing",
+            key="eigen_buf_notitie",
+        )
+        extreme_ph = st.checkbox(
+            "pH <= 2 of pH >= 11,5 (extreem zuur/basisch)",
+            value=False,
+            key="eigen_buf_extreme_ph",
+        )
+        if extreme_ph:
+            st.warning(
+                "⚠️ **Extreme pH (<= 2 of >= 11,5):** Overweeg om `H314` / `H318` als voorzorg "
+                "via het veld *Optioneel extra H-zinnen toevoegen* hieronder op te nemen."
+            )
+
+        extra_h_input = st.text_input(
+            "Optioneel extra H-zinnen toevoegen (komma-gescheiden)",
+            placeholder="bijv. H314, H318 (voor extreme pH of ontbrekende SOFOS-gevaren)",
+            key="eigen_buf_extra_h",
+        )
+
+        # Parse optionele numerieke velden veilig
+        damp_val = None
+        if not is_vast_buf and damp_str.strip():
+            try:
+                damp_val = max(0.0, float(damp_str.strip().replace(",", ".")))
+            except ValueError:
+                st.warning("Dampdruk is geen geldig getal en wordt genegeerd.")
+        vlampunt_val = None
+        if vlampunt_str.strip():
+            try:
+                vlampunt_val = float(vlampunt_str.strip().replace(",", "."))
+            except ValueError:
+                st.warning("Vlampunt is geen geldig getal en wordt genegeerd.")
+
+        # Dynamische ingrediëntenkiezer (losse stoffen + bestaande mengsels)
+        st.markdown("#### Ingrediënten (losse stoffen en/of opgeslagen mengsels)")
+        st.caption(
+            "Bijv. 50 ml op 60 ml totaal = 83,3%; bij 50% van 96% ethanol vul je 48,0% in. "
+            "Water hoeft niet verplicht toegevoegd te worden."
+        )
+
+        st.session_state.setdefault("eigen_buf_aantal_regels", 2)
+        opgeslagen_mengsels = (bibliotheek or {}).get("mengsels") or {}
+        eigen_sleutel = maak_mengsel_sleutel(buffer_naam.strip()) if buffer_naam.strip() else None
+
+        mengsel_opties: list[str] = []
+        mengsel_labels: dict[str, str] = {}
+        for m_sleutel, m_rij in opgeslagen_mengsels.items():
+            if eigen_sleutel and m_sleutel == eigen_sleutel:
+                continue
+            if not (m_rij.get("componenten_json") or []):
+                continue
+            opt_id = f"mengsel_ref::{m_sleutel}"
+            mengsel_opties.append(opt_id)
+            mengsel_labels[opt_id] = f"[Mengsel] {str(m_rij.get('productnaam') or m_sleutel).strip()}"
+
+        kies_opties = ["-- Kies stof of opgeslagen mengsel --"] + mengsel_opties + list(complete_stoffen_lijst)
+
+        def _format_ingr_optie(opt: str) -> str:
+            if opt in mengsel_labels:
+                return mengsel_labels[opt]
+            return weergave_dict.get(opt, opt)
+
+        gekozen_items: list[dict] = []
+        aantal_regels = int(st.session_state["eigen_buf_aantal_regels"])
+        for i in range(aantal_regels):
+            r_col1, r_col2 = st.columns([3.2, 1.2])
+            with r_col1:
+                keuze = st.selectbox(
+                    f"Ingrediënt {i + 1}",
+                    options=kies_opties,
+                    format_func=_format_ingr_optie,
+                    key=f"eigen_buf_ingr_{i}",
+                )
+            with r_col2:
+                pct = st.number_input(
+                    "Aandeel / reken-%",
+                    min_value=0.0,
+                    max_value=100.0,
+                    value=0.0,
+                    step=0.5,
+                    format="%.2f",
+                    key=f"eigen_buf_pct_{i}",
+                )
+
+            if keuze != "-- Kies stof of opgeslagen mengsel --" and pct > 0.0:
+                if keuze.startswith("mengsel_ref::"):
+                    m_sleutel = keuze.split("mengsel_ref::", 1)[1]
+                    m_rij = opgeslagen_mengsels.get(m_sleutel) or {}
+                    gekozen_items.append(
+                        {
+                            "type": "mengsel",
+                            "sleutel": m_sleutel,
+                            "naam": str(m_rij.get("productnaam") or m_sleutel).strip(),
+                            "aandeel_pct": float(pct),
+                        }
+                    )
+                else:
+                    meta = _haal_stof_metadata_voor_buffer(
+                        keuze,
+                        df_stoffen,
+                        st.session_state.get("handmatige_stoffen_data") or {},
+                        szw_index=szw_index,
+                    )
+                    meta["type"] = "stof"
+                    meta["concentratie_max_pct"] = float(pct)
+                    gekozen_items.append(meta)
+
+        btn_c1, btn_c2, _ = st.columns([1.4, 1.6, 3.0])
+        with btn_c1:
+            if st.button("➕ Ingrediënt toevoegen", key="eigen_buf_add_row"):
+                st.session_state["eigen_buf_aantal_regels"] = aantal_regels + 1
+                st.rerun()
+        with btn_c2:
+            if aantal_regels > 1 and st.button("➖ Laatste regel weg", key="eigen_buf_del_row"):
+                st.session_state["eigen_buf_aantal_regels"] = aantal_regels - 1
+                st.rerun()
+
+        # Live voorvertoning (uitvouwen + verrijken met zuivere-stof SDS'en + CLP-drempelfilter)
+        uitgevouwen = vouw_mengsel_componenten_uit(
+            gekozen_items,
+            opgeslagen_mengsels=opgeslagen_mengsels,
+            eigen_sleutel=eigen_sleutel,
+        )
+        uitgevouwen = verrijk_componenten_met_msds_h_zinnen(uitgevouwen, bibliotheek)
+
+        if uitgevouwen:
+            st.markdown("#### Live voorvertoning (uitgevouwen basiscomponenten & CLP-drempelcheck)")
+            tabel_rijen = []
+            for comp in uitgevouwen:
+                h_txt_comp = ", ".join(comp.get("h_zinnen") or []) or "Geen"
+                if comp.get("sds_verrijkt") and h_txt_comp != "Geen":
+                    h_txt_comp = f"{h_txt_comp} ({comp.get('h_zinnen_bron') or 'SOFOS + SDS'})"
+                tabel_rijen.append(
+                    {
+                        "Component": comp["naam"],
+                        "CAS": comp.get("cas_nummer") or "Onbekend",
+                        "Effectief %": f"{comp['concentratie_max_pct']:g}%",
+                        "Herkomst": comp.get("bron_mengsel") or "Los",
+                        "H-zinnen (stof)": h_txt_comp,
+                        "ZZS": "Ja ⚠️" if comp.get("is_zzs") else "Nee",
+                    }
+                )
+            st.dataframe(pd.DataFrame(tabel_rijen), use_container_width=True, hide_index=True)
+
+            # Eerste pass voor beschikbare fysische en gefilterde H-zinnen
+            basis_calc = bereken_mengsel_h_zinnen_met_drempels(
+                uitgevouwen,
+                extra_h_zinnen=extra_h_input,
+                vlampunt_c=vlampunt_val,
+                extreme_ph=extreme_ph,
+            )
+
+            uitgesloten_h: list[str] = []
+            if basis_calc["fysische_h_zinnen"]:
+                st.markdown("**Fysische / brandbaarheids-H-zinnen aanpassen:**")
+                for fys_code in basis_calc["fysische_h_zinnen"]:
+                    meenemen = st.checkbox(
+                        f"{fys_code} meenemen — vink uit als het verdunde mengsel niet meer ontvlambaar/reactief is",
+                        value=True,
+                        key=f"eigen_buf_fys_{fys_code}",
+                    )
+                    if not meenemen:
+                        uitgesloten_h.append(fys_code)
+
+            geforceerd_h: list[str] = []
+            if basis_calc["gefilterde_items"]:
+                with st.expander(
+                    f"ℹ️ Gefilterde H-zinnen onder CLP-drempel ({len(basis_calc['gefilterde_items'])}) — optioneel toch meenemen"
+                ):
+                    for idx_g, (c_naam, c_pct, c_h, c_reden) in enumerate(basis_calc["gefilterde_items"]):
+                        toch_aan = st.checkbox(
+                            f"Toch meenemen: **{c_h}** ({c_naam}, {c_pct:g}%) — {c_reden}",
+                            value=False,
+                            key=f"eigen_buf_force_{idx_g}_{c_naam}_{c_h}",
+                        )
+                        if toch_aan:
+                            geforceerd_h.append(c_h)
+
+            # Definitieve berekening met gebruikerskeuzes
+            definitief = bereken_mengsel_h_zinnen_met_drempels(
+                uitgevouwen,
+                extra_h_zinnen=extra_h_input,
+                geforceerd_actieve_h_zinnen=geforceerd_h,
+                uitgesloten_h_zinnen=uitgesloten_h,
+                vlampunt_c=vlampunt_val,
+                extreme_ph=extreme_ph,
+            )
+
+            actieve_h = definitief["actieve_h_zinnen"]
+            actieve_h_txt = ", ".join(actieve_h) if actieve_h else "Geen"
+            coshh_buf = bereken_coshh_klasse(actieve_h_txt)
+            szw_buf = heeft_szw_cmr_boven_drempel(uitgevouwen, szw_index, drempel_pct=0.1)
+            is_cmr_buf = check_cmr_status(actieve_h, "", is_szw_cmr=szw_buf["is_szw_cmr"])
+            afval_buf, afval_reden_buf = bepaal_mengsel_afvalcategorie(
+                buffer_naam.strip() or "Eigen buffer",
+                actieve_h,
+                uitgevouwen,
+                vlampunt_c=vlampunt_val,
+            )
+
+            p1, p2, p3 = st.columns(3)
+            p1.metric("Actieve H-zinnen", actieve_h_txt)
+            p2.metric("COSHH / CMR", f"{coshh_buf} | {'CMR ⚠️' if is_cmr_buf else 'Geen CMR'}")
+            p3.metric("Voorgestelde afvalcat.", afval_buf.split(" - ")[0] if " - " in afval_buf else afval_buf)
+            if afval_reden_buf:
+                st.caption(f"♻️ *Afvalbepaling: {afval_buf} — {afval_reden_buf}*")
+            if szw_buf["is_szw_cmr"]:
+                st.warning(f"📋 **{formatteer_szw_cmr_bron(szw_buf)}**")
+
+            if definitief["ongeldige_extra_h_zinnen"]:
+                st.warning(
+                    f"⚠️ Ongeldige extra H-zin(nen) genegeerd: {', '.join(definitief['ongeldige_extra_h_zinnen'])} "
+                    "(gebruik bijv. `H314, H318` of `EUH208`)."
+                )
+
+            if definitief["waarschuwingen"]:
+                st.info("**CLP- & veiligheidswaarschuwingen:**\n" + "\n".join(f"- {w}" for w in definitief["waarschuwingen"]))
+
+            if st.button(
+                "💾 Opslaan in bibliotheek & open in controlescherm",
+                type="primary",
+                key="eigen_buf_save_btn",
+            ):
+                naam_clean = buffer_naam.strip()
+                if not naam_clean:
+                    st.error("Vul eerst een naam voor de buffer/oplossing in.")
+                else:
+                    sleutel_opslag = maak_mengsel_sleutel(naam_clean)
+                    opgeslagen_record = {
+                        "sleutel": sleutel_opslag,
+                        "cas_nummer": None,
+                        "productnaam": naam_clean,
+                        "catalogusnummer": notitie_buf.strip()[:120] if notitie_buf.strip() else None,
+                        "type_product": "mengsel",
+                        "dampspanning_hpa": damp_val,
+                        "is_vast": is_vast_buf,
+                        "vlampunt_c": vlampunt_val,
+                        "oel_mg_m3": None,
+                        "h_zinnen_sds": actieve_h,
+                        "is_cmr_sds": is_cmr_buf,
+                        "h_zinnen_afgeleid_uit_tekst": False,
+                        "componenten_json": uitgevouwen,
+                        "leverancier": "Eigen labbuffer / recept",
+                        "revisiedatum": None,
+                        "synoniemen": buffer_synoniemen.strip(),
+                        "pdf_pad": None,
+                    }
+                    opslag_msg = ""
+                    if supabase_client:
+                        try:
+                            opgeslagen_record = sla_msds_op(
+                                supabase_client,
+                                sleutel_opslag,
+                                opgeslagen_record,
+                                pdf_bytes=None,
+                            )
+                            opslag_msg = " Opgeslagen in centrale bibliotheek."
+                        except Exception as exc:
+                            st.error(f"Kon eigen buffer niet opslaan in Supabase: {exc}")
+                            opslag_msg = " (Alleen lokaal geopend in controlescherm.)"
+
+                    _laad_mengsel_uit_bibliotheek_in_controlescherm(opgeslagen_record)
+                    st.session_state["tab1_eigen_buffer_feedback"] = (
+                        f"Eigen buffer '{naam_clean}' geopend in het mengsel-controlescherm.{opslag_msg}"
+                    )
+                    st.rerun()

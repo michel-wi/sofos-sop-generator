@@ -15,7 +15,7 @@ from modules.database import schoon_stofnaam
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 GEMINI_MODEL = DEFAULT_GEMINI_MODEL
 
-_H_CODE_REGEX = re.compile(r"\bH\d{3}[A-Za-z]*\b", re.IGNORECASE)
+_H_CODE_REGEX = re.compile(r"\b(?:EU)?H\d{3}[A-Za-z]*\b", re.IGNORECASE)
 _NUMMER_REGEX = re.compile(r"[-+]?\d+(?:[.,]\d+)?")
 
 _DRUK_FACTOREN_NAAR_HPA: dict[str, float] = {
@@ -87,6 +87,9 @@ class SdsComponent(BaseModel):
     concentratie_tekst: Optional[str] = None
     concentratie_pct: float = 100.0
     h_zinnen: list[str] = Field(default_factory=list)
+    is_cmr: bool = False
+    is_zzs: bool = False
+    bron_mengsel: Optional[str] = None
 
 
 class SdsAnalyseResultaat(BaseModel):
@@ -180,7 +183,11 @@ def normaliseer_h_zinnen(h_zinnen) -> list[str]:
     resultaat: list[str] = []
     gezien: set[str] = set()
     for match in _H_CODE_REGEX.findall(tekst):
-        code = "H" + match[1:].strip()
+        raw_code = match.strip()
+        if raw_code.upper().startswith("EUH"):
+            code = "EUH" + raw_code[3:]
+        else:
+            code = "H" + raw_code[1:]
         sleutel = code.upper()
         if sleutel not in gezien:
             gezien.add(sleutel)
