@@ -248,6 +248,21 @@ class TestAnnoteerWerkprotocol(unittest.TestCase):
         )
         self.assertEqual(resultaat, "Stap 19: Extraheer met **🧪 SEVAG (TRICHLOORMETHAAN, fenol)**.")
 
+    def test_handmatige_stof_melding_bevat_geen_lumc_emailadres(self):
+        from pathlib import Path
+
+        tab_sop_bron = (
+            Path(__file__).resolve().parent.parent / "modules" / "ui" / "tab_sop.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn(
+            "ℹ️ **Advies / Notice:** Deze stof is handmatig toegevoegd. "
+            "Raadpleeg altijd het Veiligheidsinformatieblad (SDS) van de leverancier.",
+            tab_sop_bron,
+        )
+        self.assertNotIn("lumc.nl", tab_sop_bron.lower())
+        self.assertNotIn("afdeling veiligheid en milieu", tab_sop_bron.lower())
+        self.assertNotIn("centrale databank", tab_sop_bron.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

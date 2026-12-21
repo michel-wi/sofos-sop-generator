@@ -437,7 +437,7 @@ def render_tab_sop(
         st.markdown(f"#### 2.{index+1} {display_naam} (CAS: {b['cas']})")
         if b.get('is_handmatig'):
             st.info(
-                "ℹ️ **Advies / Notice:** Deze stof is handmatig toegevoegd. Raadpleeg altijd het Veiligheidsinformatieblad (SDS) van de leverancier. Indien deze stof veel gebruikt wordt, stuur dan een e-mail naar *Afdeling Veiligheid en Milieu@Lumc.nl* om deze aan de centrale databank toe te voegen."
+                "ℹ️ **Advies / Notice:** Deze stof is handmatig toegevoegd. Raadpleeg altijd het Veiligheidsinformatieblad (SDS) van de leverancier."
             )
         if is_cmr_definitief:
             cmr_bronnen_nl = []
