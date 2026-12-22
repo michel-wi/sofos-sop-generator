@@ -206,23 +206,38 @@ def bouw_mengsel_regex(zoekterm: str) -> Optional[re.Pattern]:
     return re.compile(r"(?<!\w)" + patroon_kern + r"(?!\w)", re.IGNORECASE)
 
 
+_SYNONIEM_SPLIT_REGEX = re.compile(r"[;\r\n]+|,\s+|(?<=\w{3}),(?=[A-Za-z]{2})")
+
+
 def parse_synoniemen(tekst) -> list[str]:
-    """Zet komma-gescheiden synoniemtekst of lijst om naar unieke, opgeschoonde strings."""
+    """
+    Uniforme, achterwaarts compatibele synoniemen-parser:
+    - Splitst altijd op `;`, regeleindes, komma gevolgd door spatie (`,\\s+`), of een komma
+      tussen langere woorden (`(?<=\\w{3}),(?=[A-Za-z]{2})`), zodat gemengde strings met zowel
+      `;` als `, ` correct splitsen én chemische namen met komma's zonder spatie
+      (`1,3-propaandiol`, `N,N-dimethylformamide`, `RM,2-BUTOXYETHANOL`) heel blijven.
+    - Stript spaties en losse komma's aan begin/einde, slaat lege waarden over en ontdubbelt
+      hoofdletterongevoelig met behoud van volgorde.
+    """
     if tekst is None or (not isinstance(tekst, (str, list, tuple, set)) and pd.isna(tekst)):
         return []
 
+    ruw: list[str] = []
     if isinstance(tekst, (list, tuple, set)):
-        ruw = [str(item) for item in tekst if item is not None]
+        for item in tekst:
+            if item is None or (not isinstance(item, str) and pd.isna(item)):
+                continue
+            ruw.extend(_SYNONIEM_SPLIT_REGEX.split(str(item)))
     else:
         tekst_str = str(tekst)
         if not tekst_str.strip() or tekst_str.strip().lower() == "nan":
             return []
-        ruw = re.split(r"[,;\n]+", tekst_str)
+        ruw = _SYNONIEM_SPLIT_REGEX.split(tekst_str)
 
     resultaat: list[str] = []
     gezien: set[str] = set()
     for item in ruw:
-        schoon = item.strip()
+        schoon = item.strip().strip(",").strip()
         if not schoon:
             continue
         sleutel = schoon.lower()
@@ -232,9 +247,14 @@ def parse_synoniemen(tekst) -> list[str]:
     return resultaat
 
 
+def formatteer_synoniemen(lijst) -> str:
+    """Formatteert een lijst of string met synoniemen als nette puntkomma-gescheiden string (`; `)."""
+    return "; ".join(parse_synoniemen(lijst))
+
+
 def format_synoniemen(lijst) -> str:
-    """Formatteert een lijst of string met synoniemen als nette komma-gescheiden string."""
-    return ", ".join(parse_synoniemen(lijst))
+    """Alias voor `formatteer_synoniemen` (achterwaartse compatibiliteit)."""
+    return formatteer_synoniemen(lijst)
 
 
 def _parse_componenten_json(waarde) -> list[dict]:
@@ -277,6 +297,8 @@ def _parse_componenten_json(waarde) -> list[dict]:
                 comp_dict["is_zzs"] = bool(item.get("is_zzs"))
             if item.get("bron_mengsel"):
                 comp_dict["bron_mengsel"] = str(item.get("bron_mengsel")).strip()
+            if item.get("sds_originele_naam"):
+                comp_dict["sds_originele_naam"] = str(item.get("sds_originele_naam")).strip()
             componenten.append(comp_dict)
     return componenten
 
@@ -293,6 +315,7 @@ def sds_rij_naar_analyse_resultaat(rij: dict) -> SdsAnalyseResultaat:
             is_cmr=bool(c.get("is_cmr", False)),
             is_zzs=bool(c.get("is_zzs", False)),
             bron_mengsel=c.get("bron_mengsel"),
+            sds_originele_naam=c.get("sds_originele_naam"),
         )
         for c in _parse_componenten_json(rij.get("componenten_json"))
     ]
@@ -740,7 +763,7 @@ def werk_synoniemen_bij(supabase, sleutel: str, synoniemen_tekst) -> str:
     if not sleutel or not str(sleutel).strip():
         raise ValueError("SDS-sleutel ontbreekt.")
 
-    geformatteerd = format_synoniemen(synoniemen_tekst)
+    geformatteerd = formatteer_synoniemen(synoniemen_tekst)
     supabase.table(MSDS_TABEL).update(
         {
             "synoniemen": geformatteerd,
@@ -749,3 +772,25 @@ def werk_synoniemen_bij(supabase, sleutel: str, synoniemen_tekst) -> str:
     ).eq("sleutel", str(sleutel).strip()).execute()
     wis_msds_bibliotheek_cache()
     return geformatteerd
+
+
+def werk_msds_componenten_bij(supabase, sleutel: str, componenten_json: list[dict]) -> list[dict]:
+    """
+    Werkt uitsluitend `componenten_json` en `bijgewerkt_op` bij voor een bestaande rij in
+    `msds_gegevens`, zonder `pdf_pad`, `synoniemen`, `dampspanning_hpa`, `vlampunt_c` of
+    andere velden te overschrijven.
+    """
+    if not supabase:
+        raise ValueError("Geen Supabase-verbinding beschikbaar.")
+    if not sleutel or not str(sleutel).strip():
+        raise ValueError("SDS-sleutel ontbreekt.")
+
+    opgeschoond = _parse_componenten_json(componenten_json)
+    supabase.table(MSDS_TABEL).update(
+        {
+            "componenten_json": opgeschoond,
+            "bijgewerkt_op": datetime.now(timezone.utc).isoformat(),
+        }
+    ).eq("sleutel", str(sleutel).strip()).execute()
+    wis_msds_bibliotheek_cache()
+    return opgeschoond

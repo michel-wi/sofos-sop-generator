@@ -24,7 +24,7 @@ from modules.database import (
 )
 from modules.msds_bibliotheek import (
     download_msds_pdf_cached,
-    format_synoniemen,
+    formatteer_synoniemen,
     is_geldig_cas,
     is_sofos_mengsel_of_kit,
     laad_msds_bibliotheek,
@@ -474,13 +474,13 @@ def render_tab_invoer(gekozen_stoffen, df_stoffen, supabase_client=None, szw_ind
                     behouden_txt = _format_behouden_sofos_tekst(merge_vs_sofos)
                     st.info(f"ℹ️ **Aanwezig in SOFOS, niet op SDS — blijft behouden** ({behouden_txt})")
 
-                syn_standaard_tab2 = format_synoniemen(
+                syn_standaard_tab2 = formatteer_synoniemen(
                     (bib_sds or {}).get("synoniemen") or sds_res.voorgestelde_synoniemen
                 )
                 synoniemen_tab2 = st.text_input(
-                    "Synoniemen / labnamen (optioneel, komma-gescheiden)",
+                    "Synoniemen / labnamen (optioneel, gescheiden door ;)",
                     value=syn_standaard_tab2,
-                    placeholder="bijv. EtOH, MeOH, SEVAG",
+                    placeholder="bijv. EtOH; MeOH; 1,3-propaandiol",
                     key=f"tab2_sds_syn_{stof}",
                 )
 

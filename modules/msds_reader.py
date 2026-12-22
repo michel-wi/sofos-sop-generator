@@ -59,7 +59,7 @@ Analyseer het bijgevoegde SDS-PDF-document zorgvuldig (inclusief alle tabellen) 
    - type_product: "zuivere_stof" als het om één stof gaat (Rubriek 3.1), of "mengsel" als het om een mengsel gaat (Rubriek 3.2).
    - cas_nummer: bij een zuivere stof het hoofd-CAS-nummer (bijv. "67-56-1"); bij een mengsel null/leeg tenzij er één specifiek product-CAS is vermeld.
    - componenten: bij een mengsel alle gevaarlijke ingrediënten/componenten uit de tabel in Rubriek 3.2 (bij een zuivere stof optioneel of met concentratie 100.0):
-     * naam: naam van de component
+     * naam: naam van de component. Laat interne ERP- of grondstofvoorvoegsels (zoals "RM,", "RM-", "RAW MATERIAL,") vóór chemische namen in Rubriek 3 weg en geef alleen de zuivere chemische naam terug.
      * cas_nummer: CAS-nummer (indien vermeld)
      * concentratie_tekst: originele concentratietekst uit de tabel, bijv. ">= 30 - < 50%"
      * concentratie_pct: float met de worst-case bovengrens van het concentratiebereik (bijv. 50.0 bij ">= 30 - < 50%", 100.0 bij zuivere stof)
@@ -90,6 +90,7 @@ class SdsComponent(BaseModel):
     is_cmr: bool = False
     is_zzs: bool = False
     bron_mengsel: Optional[str] = None
+    sds_originele_naam: Optional[str] = None
 
 
 class SdsAnalyseResultaat(BaseModel):
@@ -135,13 +136,44 @@ def _schoon_optionele_tekst(waarde: Optional[str]) -> Optional[str]:
     return schoon
 
 
+_ERP_VOORVOEGSEL_REGEX = re.compile(
+    r"^\s*(?:RAW\s+MATERIAL(?:\s*[,:\-–—]+\s*|\s+)|RM(?:\s*[,:\-–—]+\s*|\s+))",
+    re.IGNORECASE,
+)
+
+
+def schoon_componentnaam_op(naam: Optional[str]) -> str:
+    """
+    Stript bekende interne ERP-/leveranciersvoorvoegsels aan het begin van een componentnaam
+    (zoals 'RM,', 'RM-', 'RM:', 'RM ', 'RAW MATERIAL,', 'RAW MATERIAL:', 'RAW MATERIAL -'),
+    zonder ooit echte chemische locanten/prefixen (zoals N,N-, 1,2-, 1,3-, 2,4-, O-, p-, m-,
+    (R)-, (S)-, D-, L-, cis-, trans-) aan te raken.
+    """
+    if naam is None or (not isinstance(naam, str) and pd.isna(naam)):
+        return ""
+    tekst = str(naam).strip()
+    if not tekst:
+        return ""
+
+    while True:
+        nieuw = _ERP_VOORVOEGSEL_REGEX.sub("", tekst, count=1).strip()
+        if nieuw == tekst or not nieuw:
+            break
+        tekst = nieuw
+
+    return tekst.strip(" ,;:")
+
+
 def _schoon_voorgestelde_synoniemen(synoniemen) -> list[str]:
     if not synoniemen:
         return []
     if isinstance(synoniemen, str):
-        kandidaten = [deel.strip() for deel in synoniemen.split(",")]
+        kandidaten = [
+            deel.strip().strip(",").strip()
+            for deel in re.split(r"[;\r\n]+|,\s+|(?<=\w{3}),(?=[A-Za-z]{2})", synoniemen.strip())
+        ]
     else:
-        kandidaten = [str(item).strip() for item in synoniemen if item is not None]
+        kandidaten = [str(item).strip().strip(",").strip() for item in synoniemen if item is not None]
 
     resultaat: list[str] = []
     gezien: set[str] = set()
@@ -248,13 +280,23 @@ def _normaliseer_resultaat(res: SdsAnalyseResultaat) -> SdsAnalyseResultaat:
             else:
                 pct = max(0.0, min(100.0, pct_val))
 
+        ruwe_comp_naam = comp.naam.strip()
+        schone_comp_naam = schoon_componentnaam_op(ruwe_comp_naam) or ruwe_comp_naam
+        orig_comp_naam = comp.sds_originele_naam
+        if not orig_comp_naam and schone_comp_naam != ruwe_comp_naam:
+            orig_comp_naam = ruwe_comp_naam
+
         genorm_componenten.append(
             SdsComponent(
-                naam=comp.naam.strip(),
+                naam=schone_comp_naam,
                 cas_nummer=comp_cas,
                 concentratie_tekst=comp.concentratie_tekst.strip() if comp.concentratie_tekst else None,
                 concentratie_pct=pct,
                 h_zinnen=comp_h,
+                is_cmr=bool(comp.is_cmr),
+                is_zzs=bool(comp.is_zzs),
+                bron_mengsel=comp.bron_mengsel,
+                sds_originele_naam=orig_comp_naam,
             )
         )
 
@@ -585,7 +627,8 @@ def zoek_database_kandidaten(
 
     # 2. Secundaire match op naam (exact of EN/NL-genormaliseerd op SORTEERNAAM NL, SORTEERNAAM EN / original_name)
     if not matches:
-        naam_clean = schoon_stofnaam(naam).lower()
+        naam_opgeschoond = schoon_componentnaam_op(naam) or str(naam or "")
+        naam_clean = schoon_stofnaam(naam_opgeschoond).lower()
         naam_norm = _normaliseer_stofnaam_vergelijking(naam_clean)
         if naam_clean:
             for _, row in df_stoffen.iterrows():

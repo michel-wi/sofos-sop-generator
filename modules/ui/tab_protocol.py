@@ -18,7 +18,7 @@ from modules.berekeningen import (
 from modules.database import laad_szw_cmr_lijst, sla_handmatige_stof_op
 from modules.msds_bibliotheek import (
     download_msds_pdf_cached,
-    format_synoniemen,
+    formatteer_synoniemen,
     is_geldig_cas,
     laad_msds_bibliotheek,
     maak_mengsel_sleutel,
@@ -29,14 +29,17 @@ from modules.msds_bibliotheek import (
     sla_msds_op,
     strip_merk_prefix,
     vind_synoniem_conflicten,
+    werk_msds_componenten_bij,
     werk_synoniemen_bij,
 )
 from modules.msds_reader import (
     SdsAnalyseResultaat,
+    SdsComponent,
     analyseer_sds_pdf,
     koppel_component_aan_database,
     merge_sofos_met_sds,
     normaliseer_h_zinnen,
+    schoon_componentnaam_op,
 )
 from modules.nlp import extract_text_from_pdf, vind_stoffen_in_tekst
 
@@ -178,7 +181,7 @@ def _format_mengsel_optie_label(rij: dict) -> str:
     naam = str(rij.get("productnaam") or "Onbekend mengsel").strip()
     lev = str(rij.get("leverancier") or "").strip()
     rev = str(rij.get("revisiedatum") or "").strip()
-    syns = format_synoniemen(rij.get("synoniemen"))
+    syns = formatteer_synoniemen(rij.get("synoniemen"))
 
     label = naam
     if lev:
@@ -249,7 +252,7 @@ def _laad_mengsel_uit_bibliotheek_in_controlescherm(rij: dict):
 
 def _bouw_vooringevulde_synoniemen(resultaat: SdsAnalyseResultaat, bibliotheek: dict, bib_rij: dict | None) -> str:
     if bib_rij is not None:
-        return format_synoniemen(bib_rij.get("synoniemen"))
+        return formatteer_synoniemen(bib_rij.get("synoniemen"))
 
     kandidaten: list[str] = []
     if resultaat.type_product == "mengsel":
@@ -264,7 +267,7 @@ def _bouw_vooringevulde_synoniemen(resultaat: SdsAnalyseResultaat, bibliotheek: 
             kandidaten.extend(parse_synoniemen(bestaande.get("synoniemen")))
         kandidaten.extend(resultaat.voorgestelde_synoniemen or [])
 
-    return format_synoniemen(kandidaten)
+    return formatteer_synoniemen(kandidaten)
 
 
 def _sla_zuivere_stof_in_bibliotheek_op(
@@ -383,6 +386,8 @@ def _render_sds_controlescherm(
     supabase_client,
     bibliotheek: dict,
     szw_index: dict | None = None,
+    weergave_dict: dict | None = None,
+    complete_stoffen_lijst: list[str] | None = None,
 ):
     bron = st.session_state.get("tab1_sds_bron", "upload")
     bib_rij = st.session_state.get("tab1_sds_bibliotheek_rij")
@@ -453,9 +458,9 @@ def _render_sds_controlescherm(
 
         syn_standaard = _bouw_vooringevulde_synoniemen(resultaat, bibliotheek, bib_rij)
         synoniemen_tekst = st.text_input(
-            "Synoniemen / labnamen (komma-gescheiden)",
+            "Synoniemen / labnamen (gescheiden door ; — bijv. EtOH; MeOH; 1,3-propaandiol)",
             value=syn_standaard,
-            placeholder="bijv. EtOH, MeOH, absolute alcohol",
+            placeholder="bijv. EtOH; MeOH; 1,3-propaandiol",
             key=f"tab1_sds_syn_pure_{run_id}",
         )
 
@@ -777,6 +782,10 @@ def _render_sds_controlescherm(
         )
         actieve_comp_namen = drempel_check_mix["componenten_met_actieve_gevaren"]
 
+        handmatige_koppelingen: dict[int, dict] = {}
+        heeft_niet_gematchte = False
+        koppel_opties = ["— Kies SOFOS-stof om te koppelen —"] + list(complete_stoffen_lijst or [])
+
         for idx, comp in enumerate(resultaat.componenten):
             db_match = comp_db_matches[idx]
             comp_meta = comp_dicts_preview[idx]
@@ -802,8 +811,9 @@ def _render_sds_controlescherm(
             with row_cols[1]:
                 st.markdown(f"**{comp.naam}**")
                 bron_txt = f" | via `{comp.bron_mengsel}`" if comp.bron_mengsel else ""
+                orig_txt = f" | SDS: `{comp.sds_originele_naam}`" if comp.sds_originele_naam else ""
                 st.caption(
-                    f"CAS: {comp.cas_nummer or 'Onbekend'} | Bereik: `{comp.concentratie_tekst or '-'}`{bron_txt}"
+                    f"CAS: {comp.cas_nummer or 'Onbekend'} | Bereik: `{comp.concentratie_tekst or '-'}`{bron_txt}{orig_txt}"
                 )
                 if not standaard_aan:
                     st.caption("ℹ️ *Onder CLP-drempel (optioneel aan te vinken)*")
@@ -833,9 +843,39 @@ def _render_sds_controlescherm(
                     gekozen_match = kandidaten[0]
                     st.success(f"SOFOS-match: {gekozen_match['sorteernaam']}")
                 else:
+                    heeft_niet_gematchte = True
                     gekozen_match = None
-                    st.info("Nieuw")
-                    st.caption("Niet in SOFOS")
+                    st.warning("Niet automatisch gekoppeld aan SOFOS")
+                    handm_keuze = st.selectbox(
+                        "Koppel aan SOFOS-stof",
+                        options=koppel_opties,
+                        index=0,
+                        format_func=lambda x: (
+                            x
+                            if x == "— Kies SOFOS-stof om te koppelen —"
+                            else (weergave_dict or {}).get(x, x)
+                        ),
+                        key=f"tab1_sds_comp_manual_link_{run_id}_{idx}",
+                        label_visibility="collapsed",
+                    )
+                    if handm_keuze != "— Kies SOFOS-stof om te koppelen —":
+                        gekozen_meta = _haal_stof_metadata_voor_buffer(
+                            handm_keuze,
+                            df_stoffen,
+                            st.session_state.get("handmatige_stoffen_data") or {},
+                            szw_index=szw_index,
+                        )
+                        gekozen_match = {
+                            "sorteernaam": handm_keuze,
+                            "cas_nummer": gekozen_meta.get("cas_nummer") or "",
+                            "h_zinnen": ", ".join(gekozen_meta.get("h_zinnen") or []) or "Geen",
+                            "cmr": "Aangevinkt" if gekozen_meta.get("is_cmr") else "Uitgevinkt",
+                            "is_cmr": bool(gekozen_meta.get("is_cmr", False)),
+                            "is_handmatig": handm_keuze in (st.session_state.get("handmatige_stoffen_data") or {}),
+                            "is_mengsel": False,
+                            "match_type": "handmatig",
+                        }
+                        handmatige_koppelingen[idx] = gekozen_match
             with row_cols[4]:
                 szw_comp_tag = f" | **SZW: {szw_comp['cmr_categorie']}**" if szw_comp["is_szw_cmr"] else ""
                 st.caption(f"**SDS H:** {comp_h_tekst}" + (" | **CMR ⚠️**" if comp_cmr else "") + szw_comp_tag)
@@ -847,6 +887,78 @@ def _render_sds_controlescherm(
                         st.caption("ℹ️ *SOFOS heeft extra gevaren/CMR — blijft behouden.*")
 
             component_keuzes.append((gekozen, comp, pct, gekozen_match))
+
+        if heeft_niet_gematchte:
+            if st.button(
+                "💾 Koppeling opslaan in SDS-bibliotheek",
+                disabled=not bool(handmatige_koppelingen),
+                key=f"tab1_sds_save_manual_links_{run_id}",
+            ):
+                nieuwe_componenten_payload: list[dict] = []
+                nieuwe_sds_componenten: list[SdsComponent] = []
+                for idx_c, (_gekozen, comp, pct, _match) in enumerate(component_keuzes):
+                    gekoppelde = handmatige_koppelingen.get(idx_c)
+                    if gekoppelde:
+                        orig_naam = comp.sds_originele_naam or comp.naam.strip()
+                        nieuwe_naam = gekoppelde["sorteernaam"]
+                        nieuw_cas = gekoppelde.get("cas_nummer") or comp.cas_nummer
+                    else:
+                        orig_naam = comp.sds_originele_naam
+                        nieuwe_naam = comp.naam.strip()
+                        nieuw_cas = comp.cas_nummer
+
+                    nieuwe_componenten_payload.append(
+                        {
+                            "naam": nieuwe_naam,
+                            "cas_nummer": nieuw_cas,
+                            "concentratie_tekst": comp.concentratie_tekst,
+                            "concentratie_pct": float(pct),
+                            "concentratie_max_pct": float(pct),
+                            "h_zinnen": normaliseer_h_zinnen(comp.h_zinnen),
+                            "is_cmr": bool(comp.is_cmr or check_cmr_status(comp.h_zinnen, "")),
+                            "is_zzs": bool(comp.is_zzs),
+                            "bron_mengsel": comp.bron_mengsel,
+                            "sds_originele_naam": orig_naam,
+                        }
+                    )
+                    nieuwe_sds_componenten.append(
+                        comp.model_copy(
+                            update={
+                                "naam": nieuwe_naam,
+                                "cas_nummer": nieuw_cas,
+                                "concentratie_pct": float(pct),
+                                "sds_originele_naam": orig_naam,
+                            }
+                        )
+                    )
+
+                if bron == "bibliotheek" and bib_rij and bib_rij.get("sleutel") and supabase_client:
+                    try:
+                        opgeschoond = werk_msds_componenten_bij(
+                            supabase_client,
+                            bib_rij["sleutel"],
+                            nieuwe_componenten_payload,
+                        )
+                        bib_rij["componenten_json"] = opgeschoond
+                        st.session_state["tab1_sds_bibliotheek_rij"] = bib_rij
+                        st.session_state["tab1_sds_result"] = sds_rij_naar_analyse_resultaat(bib_rij)
+                        st.session_state["tab1_sds_run_id"] = st.session_state.get("tab1_sds_run_id", 0) + 1
+                        st.session_state["tab1_sds_feedback"] = (
+                            f"{len(handmatige_koppelingen)} SOFOS-koppeling(en) opgeslagen in de SDS-bibliotheek."
+                        )
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Kon SOFOS-koppeling niet opslaan in SDS-bibliotheek: {exc}")
+                else:
+                    st.session_state["tab1_sds_result"] = resultaat.model_copy(
+                        update={"componenten": nieuwe_sds_componenten}
+                    )
+                    st.session_state["tab1_sds_run_id"] = st.session_state.get("tab1_sds_run_id", 0) + 1
+                    st.session_state["tab1_sds_feedback"] = (
+                        f"{len(handmatige_koppelingen)} SOFOS-koppeling(en) toegepast in het controlescherm "
+                        "(wordt meegenomen bij opslaan of uitsplitsen)."
+                    )
+                    st.rerun()
 
     som_melding = bouw_som_rekenpercentages_melding(
         [pct for gekozen, _comp, pct, _match in component_keuzes if gekozen]
@@ -860,9 +972,9 @@ def _render_sds_controlescherm(
         syn_col1, syn_col2 = st.columns([3, 1])
         with syn_col1:
             synoniemen_tekst = st.text_input(
-                "Synoniemen / labnamen (komma-gescheiden)",
+                "Synoniemen / labnamen (gescheiden door ; — bijv. WB1; Second Wash Buffer; 1,3-propaandiol)",
                 value=syn_standaard,
-                placeholder="bijv. SEVAG, PCI, fenol/chloroform/isoamylalcohol",
+                placeholder="bijv. WB1; Second Wash Buffer; 1,3-propaandiol",
                 key=f"tab1_sds_syn_mix_{run_id}",
             )
         with syn_col2:
@@ -881,9 +993,9 @@ def _render_sds_controlescherm(
                     st.error(f"Kon synoniemen niet bijwerken: {exc}")
     else:
         synoniemen_tekst = st.text_input(
-            "Synoniemen / labnamen (komma-gescheiden)",
+            "Synoniemen / labnamen (gescheiden door ; — bijv. WB1; Second Wash Buffer; 1,3-propaandiol)",
             value=syn_standaard,
-            placeholder="bijv. SEVAG, PCI, fenol/chloroform/isoamylalcohol",
+            placeholder="bijv. WB1; Second Wash Buffer; 1,3-propaandiol",
             key=f"tab1_sds_syn_mix_{run_id}",
         )
 
@@ -945,6 +1057,7 @@ def _render_sds_controlescherm(
                 "is_cmr": bool(comp.is_cmr or check_cmr_status(comp.h_zinnen, "")),
                 "is_zzs": bool(comp.is_zzs),
                 "bron_mengsel": comp.bron_mengsel,
+                "sds_originele_naam": comp.sds_originele_naam,
             }
             for _gekozen, comp, pct, _db_match in component_keuzes
         ]
@@ -1311,6 +1424,8 @@ def render_tab_protocol(
                 supabase_client,
                 bibliotheek,
                 szw_index=szw_index,
+                weergave_dict=weergave_dict,
+                complete_stoffen_lijst=complete_stoffen_lijst,
             )
 
     st.markdown("---")
@@ -1495,8 +1610,8 @@ def _render_eigen_buffer_samensteller(
                 key="eigen_buf_naam",
             )
             buffer_synoniemen = st.text_input(
-                "Optionele synoniemen (komma-gescheiden)",
-                placeholder="bijv. Guanidine thiocyanate buffer, WB1",
+                "Optionele synoniemen (gescheiden door ; — bijv. WB1; Second Wash Buffer; 1,3-propaandiol)",
+                placeholder="bijv. Guanidine thiocyanate buffer; WB1; 1,3-propaandiol",
                 key="eigen_buf_synoniemen",
             )
         with b_col2:

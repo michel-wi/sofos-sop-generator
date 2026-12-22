@@ -228,7 +228,7 @@ class TestSupabaseBibliotheekActies(unittest.TestCase):
             pdf_bytes=b"%PDF-1.4 ethanol",
         )
         self.assertEqual(res_zuiver["pdf_pad"], "cas_64-17-5.pdf")
-        self.assertEqual(res_zuiver["synoniemen"], "EtOH, absolute alcohol")
+        self.assertEqual(res_zuiver["synoniemen"], "EtOH; absolute alcohol")
         self.assertEqual(sb.uploads[-1]["file_options"], {"content-type": "application/pdf", "upsert": "true"})
         self.assertEqual(sb.ops[-1]["on_conflict"], "sleutel")
         self.assertEqual(download_msds_pdf(sb, "cas_64-17-5.pdf"), b"%PDF-1.4 ethanol")
@@ -312,12 +312,12 @@ class TestSupabaseBibliotheekActies(unittest.TestCase):
             "mengsel:phenol-chloroform-isoamyl-alcohol|carl-roth",
             "Phenol/Chloroform/Isoamyl alcohol, SEVAG, PCI",
         )
-        self.assertEqual(nieuw, "Phenol/Chloroform/Isoamyl alcohol, SEVAG, PCI")
+        self.assertEqual(nieuw, "Phenol/Chloroform/Isoamyl alcohol; SEVAG; PCI")
         opgeslagen = sb.rijen[0]
         self.assertEqual(opgeslagen["pdf_pad"], "mengsel_phenol-chloroform-isoamyl-alcohol_carl-roth.pdf")
         self.assertEqual(opgeslagen["dampspanning_hpa"], 210.0)
         self.assertEqual(len(opgeslagen["componenten_json"]), 1)
-        self.assertEqual(opgeslagen["synoniemen"], "Phenol/Chloroform/Isoamyl alcohol, SEVAG, PCI")
+        self.assertEqual(opgeslagen["synoniemen"], "Phenol/Chloroform/Isoamyl alcohol; SEVAG; PCI")
 
     def test_dummy_cas_geweigerd_voor_opslag_en_auto_invullen(self):
         sb = _FakeSupabase()
